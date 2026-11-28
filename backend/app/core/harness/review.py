@@ -23,8 +23,8 @@ logger = structlog.get_logger(__name__)
 
 
 async def review_run(
-    db: AsyncSession, llm: Any, traj: RunTrajectory, signals: dict | None = None
-) -> dict:
+    db: AsyncSession, llm: Any, traj: RunTrajectory, signals: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Judge the run, diagnose any failure, and distil a reusable skill."""
     signals = signals or {}
     summary = {
@@ -46,13 +46,17 @@ async def review_run(
         )
         failure_class = diagnosis.failure_class
 
-    distilled = await distil_skill(llm, traj.platform, summary)
+    # Distil ONLY from clean successes: a failed run is where the agent was lost or steered by
+    # hostile page content, and the self-report is page-derived text, so it never reaches distil.
     skill_id = None
-    if distilled.worth_saving and distilled.content.strip():
-        skill = await skills.record_skill(
-            db, traj.platform, distilled.content, created_by="distiller"
-        )
-        skill_id = skill.id if skill else None  # None ⇒ rejected by the PII gate
+    if judge.verdict == RunVerdictResult.SUCCESS and traj.status != "failed":
+        distil_summary = {k: v for k, v in summary.items() if k != "agent_self_report"}
+        distilled = await distil_skill(llm, traj.platform, distil_summary)
+        if distilled.worth_saving and distilled.content.strip():
+            skill = await skills.record_skill(
+                db, traj.user_id, traj.platform, distilled.content, created_by="distiller"
+            )
+            skill_id = skill.id if skill else None  # None ⇒ rejected by the PII gate
 
     logger.info(
         "harness.review_complete",

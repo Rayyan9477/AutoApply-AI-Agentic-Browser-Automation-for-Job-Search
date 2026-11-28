@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict
 
 from app.core.documents.docx_renderer import DOCXRenderer
 from app.core.documents.pdf_renderer import PDFRenderer
-from app.core.exceptions import GenerationError
+from app.core.exceptions import GenerationError, LLMBudgetExceededError
 from app.core.llm.client import LLMClient
 from app.core.llm.prompts.cover_letter import (
     CoverLetterTemplate,
@@ -204,7 +204,10 @@ class DocumentGenerator:
 
         # Generate content via LLM
         content = await self._generate_letter_content(
-            template, job_description, resume_text, company_info,
+            template,
+            job_description,
+            resume_text,
+            company_info,
         )
 
         # Render in parallel
@@ -216,7 +219,9 @@ class DocumentGenerator:
             tasks.append(
                 asyncio.ensure_future(
                     self._render_cover_letter_pdf(
-                        content, template, pdf_out,
+                        content,
+                        template,
+                        pdf_out,
                     ),
                 ),
             )
@@ -308,6 +313,8 @@ class DocumentGenerator:
             tailored = result.model_dump()
             logger.info("resume_tailored_via_llm", skills_count=len(tailored.get("skills", [])))
             return tailored
+        except LLMBudgetExceededError:
+            raise  # surface the budget stop; never silently return an untailored resume
         except Exception:
             logger.exception("resume_tailoring_failed")
             return resume_data
@@ -324,10 +331,14 @@ class DocumentGenerator:
             return self._fallback_cover_letter(job_description)
 
         prompt = render_prompt(
-            template, job_description, resume_text, company_info,
+            template,
+            job_description,
+            resume_text,
+            company_info,
         )
         response = await self._llm.complete(
-            prompt=prompt, purpose="cover_letter",
+            prompt=prompt,
+            purpose="cover_letter",
         )
         return response.content
 
@@ -351,9 +362,7 @@ class DocumentGenerator:
         output_path: Path,
     ) -> Path:
         """Render cover letter text to PDF using a template."""
-        template_dir = (
-            self._templates_dir / "cover_letter" / template.value
-        )
+        template_dir = self._templates_dir / "cover_letter" / template.value
 
         # Use template if available, otherwise fall back to inline HTML
         if (template_dir / "template.html").exists():
@@ -379,7 +388,9 @@ class DocumentGenerator:
                 css_string = css_path.read_text(encoding="utf-8")
 
             return await self._pdf.render_html_string(
-                html_content, output_path, css_string,
+                html_content,
+                output_path,
+                css_string,
             )
 
         # Inline fallback
@@ -389,7 +400,8 @@ class DocumentGenerator:
             f"{_text_to_html(content)}</body></html>"
         )
         return await self._pdf.render_html_string(
-            html, output_path,
+            html,
+            output_path,
         )
 
 

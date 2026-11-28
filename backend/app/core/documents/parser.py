@@ -12,27 +12,77 @@ from app.core.exceptions import ParseError
 logger = structlog.get_logger(__name__)
 
 _SECTION_HEADERS: list[str] = [
-    "summary", "objective", "professional summary", "profile",
-    "experience", "work experience", "professional experience", "employment",
-    "education", "academic background",
-    "skills", "technical skills", "core competencies", "competencies",
-    "certifications", "certificates", "licenses",
-    "projects", "personal projects", "key projects",
-    "publications", "awards", "honors",
-    "volunteer", "volunteering", "community involvement",
-    "languages", "interests", "references",
+    "summary",
+    "objective",
+    "professional summary",
+    "profile",
+    "experience",
+    "work experience",
+    "professional experience",
+    "employment",
+    "education",
+    "academic background",
+    "skills",
+    "technical skills",
+    "core competencies",
+    "competencies",
+    "certifications",
+    "certificates",
+    "licenses",
+    "projects",
+    "personal projects",
+    "key projects",
+    "publications",
+    "awards",
+    "honors",
+    "volunteer",
+    "volunteering",
+    "community involvement",
+    "languages",
+    "interests",
+    "references",
 ]
+# Public, immutable view of the recognised headers (lowercase, no trailing colon).
+SECTION_HEADERS: frozenset[str] = frozenset(_SECTION_HEADERS)
 
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
-_PHONE_RE = re.compile(
-    r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}"
-)
-_LINKEDIN_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?linkedin\.com/in/[a-zA-Z0-9_-]+"
-)
-_GITHUB_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?github\.com/[a-zA-Z0-9_-]+"
-)
+_PHONE_RE = re.compile(r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}")
+_LINKEDIN_RE = re.compile(r"(?:https?://)?(?:www\.)?linkedin\.com/in/[a-zA-Z0-9_-]+")
+_GITHUB_RE = re.compile(r"(?:https?://)?(?:www\.)?github\.com/[a-zA-Z0-9_-]+")
+
+
+def extract_sections(text: str) -> dict[str, str]:
+    """Split resume text into sections by matching known header lines.
+
+    A header is a line whose lowercased text (minus a trailing colon) is one of
+    ``_SECTION_HEADERS``. Text before the first header is not part of any section.
+
+    Args:
+        text: Full resume text.
+
+    Returns:
+        Mapping of normalized section name to its (stripped) content.
+    """
+    sections: dict[str, str] = {}
+    current_section: str | None = None
+    current_lines: list[str] = []
+
+    for line in text.split("\n"):
+        stripped = line.strip()
+        normalized = stripped.lower().rstrip(":")
+
+        if normalized in _SECTION_HEADERS:
+            if current_section is not None:
+                sections[current_section] = "\n".join(current_lines).strip()
+            current_section = normalized
+            current_lines = []
+        elif current_section is not None:
+            current_lines.append(stripped)
+
+    if current_section is not None:
+        sections[current_section] = "\n".join(current_lines).strip()
+
+    return sections
 
 
 class ParsedResume(BaseModel):
@@ -86,13 +136,9 @@ class DocumentParser:
 
         try:
             if suffix == ".pdf":
-                raw_text = await loop.run_in_executor(
-                    None, self._parse_pdf_sync, path
-                )
+                raw_text = await loop.run_in_executor(None, self._parse_pdf_sync, path)
             else:
-                raw_text = await loop.run_in_executor(
-                    None, self._parse_docx_sync, path
-                )
+                raw_text = await loop.run_in_executor(None, self._parse_docx_sync, path)
         except ParseError:
             raise
         except Exception as exc:
@@ -121,7 +167,7 @@ class DocumentParser:
         return result
 
     def _parse_pdf_sync(self, file_path: Path) -> str:
-        """Synchronous PDF parsing with PyPDF2.
+        """Synchronous PDF parsing with pypdf.
 
         Args:
             file_path: Path to the PDF file.
@@ -130,18 +176,21 @@ class DocumentParser:
             Extracted plain text from all pages.
         """
         try:
-            from PyPDF2 import PdfReader
+            from pypdf import PdfReader
         except ImportError as exc:
-            raise ParseError(
-                str(file_path), "PyPDF2 is required for PDF parsing"
-            ) from exc
+            raise ParseError(str(file_path), "pypdf is required for PDF parsing") from exc
 
-        reader = PdfReader(str(file_path))
-        pages: list[str] = []
-        for page in reader.pages:
-            text = page.extract_text()
-            if text:
-                pages.append(text)
+        try:
+            reader = PdfReader(str(file_path))
+            pages: list[str] = []
+            for page in reader.pages:
+                text = page.extract_text()
+                if text:
+                    pages.append(text)
+        except Exception as exc:
+            if isinstance(exc, ParseError):
+                raise
+            raise ParseError(str(file_path), f"Failed to read PDF: {exc}") from exc
 
         if not pages:
             raise ParseError(str(file_path), "No text content found in PDF")
@@ -159,9 +208,7 @@ class DocumentParser:
         try:
             from docx import Document
         except ImportError as exc:
-            raise ParseError(
-                str(file_path), "python-docx is required for DOCX parsing"
-            ) from exc
+            raise ParseError(str(file_path), "python-docx is required for DOCX parsing") from exc
 
         doc = Document(str(file_path))
         paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
@@ -171,35 +218,8 @@ class DocumentParser:
         return "\n".join(paragraphs)
 
     def _extract_sections(self, text: str) -> dict[str, str]:
-        """Extract resume sections by matching known header patterns.
-
-        Args:
-            text: Full resume text.
-
-        Returns:
-            Mapping of section name to section content.
-        """
-        lines = text.split("\n")
-        sections: dict[str, str] = {}
-        current_section: str | None = None
-        current_lines: list[str] = []
-
-        for line in lines:
-            stripped = line.strip()
-            normalized = stripped.lower().rstrip(":")
-
-            if normalized in _SECTION_HEADERS:
-                if current_section is not None:
-                    sections[current_section] = "\n".join(current_lines).strip()
-                current_section = normalized
-                current_lines = []
-            elif current_section is not None:
-                current_lines.append(stripped)
-
-        if current_section is not None:
-            sections[current_section] = "\n".join(current_lines).strip()
-
-        return sections
+        """Extract resume sections (delegates to module-level :func:`extract_sections`)."""
+        return extract_sections(text)
 
     def _extract_contact_info(self, text: str) -> dict[str, str]:
         """Extract email, phone, LinkedIn, and GitHub URLs from text.
@@ -230,9 +250,7 @@ class DocumentParser:
 
         return info
 
-    def _extract_skills_from_text(
-        self, text: str, sections: dict[str, str]
-    ) -> list[str]:
+    def _extract_skills_from_text(self, text: str, sections: dict[str, str]) -> list[str]:
         """Extract skill keywords from resume text.
 
         Prioritizes the skills section if found; otherwise scans
@@ -262,9 +280,7 @@ class DocumentParser:
             # Skills often listed with commas, pipes, bullets, or semicolons
             for delimiter in [",", "|", ";", "\u2022", "\u2023", "\u25e6"]:
                 if delimiter in line:
-                    raw_skills.extend(
-                        s.strip() for s in line.split(delimiter) if s.strip()
-                    )
+                    raw_skills.extend(s.strip() for s in line.split(delimiter) if s.strip())
                     break
             else:
                 # Single skill per line (common in bullet-point resumes)

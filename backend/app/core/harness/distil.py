@@ -30,7 +30,7 @@ class _StructuredLLM(Protocol):
     ) -> Any: ...
 
 
-async def distil_skill(llm: _StructuredLLM, domain: str, summary: dict) -> DistilledSkill:
+async def distil_skill(llm: _StructuredLLM, domain: str, summary: dict[str, Any]) -> DistilledSkill:
     """Propose a durable domain skill from a run trajectory (PII-gated by the caller)."""
     prompt = (
         f"Review this automation run on '{domain}'. What durable site knowledge would let us "

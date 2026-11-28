@@ -10,6 +10,7 @@ the observer from the agent history; recognized keys:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from app.models.enums import FailureClass
 
@@ -21,7 +22,7 @@ class Diagnosis:
     suggested_action: str
 
 
-def diagnose(signals: dict) -> Diagnosis:
+def diagnose(signals: dict[str, Any]) -> Diagnosis:
     """Classify a failed run from its trajectory signals."""
     haystack = " ".join([*signals.get("errors", []), *signals.get("evaluations", [])]).lower()
     url = (signals.get("final_url") or "").lower()
@@ -53,6 +54,31 @@ def diagnose(signals: dict) -> Diagnosis:
             "Platform rate-limited the session",
             "back off and retry later",
         )
+    # Before the LOGIN_FAILED phrases: a provider auth error ("authentication failed") is not
+    # a platform login failure.
+    if signals.get("llm_error"):
+        return Diagnosis(
+            FailureClass.LLM_ERROR,
+            "LLM provider error during reasoning",
+            "check provider/key; use fallback",
+        )
+    if has(
+        "invalid password",
+        "incorrect password",
+        "wrong password",
+        "invalid credentials",
+        "login failed",
+        "sign in failed",
+        "authentication failed",
+        "couldn't sign you in",
+        "password you entered",
+        "incorrect email or password",
+    ):
+        return Diagnosis(
+            FailureClass.LOGIN_FAILED,
+            "Login rejected (bad or changed credentials)",
+            "re-import the platform session / update credentials",
+        )
     if has("session expired", "logged out", "please sign in", "please log in") or "login" in url:
         return Diagnosis(
             FailureClass.SESSION_EXPIRED,
@@ -76,12 +102,6 @@ def diagnose(signals: dict) -> Diagnosis:
             FailureClass.FIELD_MISSING,
             "Required form field not handled",
             "extend the form-fill skill",
-        )
-    if signals.get("llm_error"):
-        return Diagnosis(
-            FailureClass.LLM_ERROR,
-            "LLM provider error during reasoning",
-            "check provider/key; use fallback",
         )
     if int(signals.get("consecutive_failures") or 0) >= 3:
         return Diagnosis(

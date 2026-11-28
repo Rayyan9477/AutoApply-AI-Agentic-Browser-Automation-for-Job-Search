@@ -1,4 +1,4 @@
-"""File storage interface (local FS now; S3 deferred to Phase 4)."""
+"""File storage interface, implemented by the local-FS and S3-compatible backends."""
 
 from __future__ import annotations
 

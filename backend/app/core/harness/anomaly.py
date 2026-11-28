@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.application import Application
+from app.models.base import to_naive_utc
 from app.models.enums import ApplicationStatus
 from app.models.harness import SystemIssue
 
@@ -79,7 +80,7 @@ async def detect_anomalies(
     now = now or datetime.now(UTC)
     # Compare against the naive-UTC column (created_at is DateTime without tz); deriving a naive
     # bound keeps the window correct on both SQLite and Postgres.
-    naive_now = now.replace(tzinfo=None) if now.tzinfo else now
+    naive_now = to_naive_utc(now)
     window_start = naive_now - timedelta(hours=RECENT_WINDOW_HOURS)
     issues: list[SystemIssue] = []
 
@@ -117,7 +118,7 @@ async def detect_anomalies(
     # 2. Queue backlog.
     if redis is not None:
         try:
-            depth = await redis.llen(_ARQ_QUEUE)
+            depth = await redis.zcard(_ARQ_QUEUE)  # Arq 0.28: arq:queue is a sorted set
         except Exception:
             depth = 0
         if depth and depth > QUEUE_DEPTH_THRESHOLD:
