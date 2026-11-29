@@ -1,8 +1,9 @@
-"""Local-dev secrets provider: Fernet/MultiFernet envelope encryption.
+"""Fernet/MultiFernet envelope-encryption secrets provider (the shipped default).
 
 Each secret gets a fresh data key (DEK); the plaintext is encrypted with the DEK, and
 the DEK is wrapped by the app's KEK (``MultiFernet``, so KEK rotation is supported by
-prepending a new key). Production uses AWS KMS instead (Phase 4).
+prepending a new key to ``SECRETS__APP_KEYS``). Production runs this provider too —
+an AWS KMS provider remains an optional unimplemented stub (see ``kms.py``).
 """
 
 from __future__ import annotations

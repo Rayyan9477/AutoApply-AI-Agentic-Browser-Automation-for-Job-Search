@@ -23,6 +23,9 @@ class ApplicationStatus(StrEnum):
     OFFER = "offer"
     WITHDRAWN = "withdrawn"
     FAILED = "failed"
+    # Terminal: the worker ran with BROWSER__LIVE_APPLY off, so nothing was submitted.
+    # Never counted as applied (status, applied_at, stats, funnel or metric).
+    SIMULATED = "simulated"
 
 
 class JobStatus(StrEnum):
@@ -59,6 +62,7 @@ class LLMPurpose(StrEnum):
     JOB_ANALYSIS = "job_analysis"
     HARNESS_JUDGE = "harness_judge"
     SKILL_DISTILL = "skill_distill"
+    BROWSER_AGENT = "browser_agent"
     GENERAL = "general"
 
 

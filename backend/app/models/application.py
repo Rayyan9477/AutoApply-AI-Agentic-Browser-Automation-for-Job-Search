@@ -1,12 +1,24 @@
 """Application tracking database model."""
 
 from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Index, String, Text, text
+from sqlalchemy import JSON, Float, ForeignKey, Index, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.base import Base, TenantMixin, TimestampMixin, UUIDPrimaryKeyMixin, pg_enum
+from app.models.base import (
+    Base,
+    TenantMixin,
+    TimestampMixin,
+    UTCDateTime,
+    UUIDPrimaryKeyMixin,
+    pg_enum,
+)
 from app.models.enums import ApplicationStatus, ApplyMode
+
+if TYPE_CHECKING:
+    from app.models.job import Job
+    from app.models.resume import Resume
 
 
 class Application(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
@@ -17,14 +29,15 @@ class Application(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
         Index("ix_application_status", "status"),
         Index("ix_application_job_id", "job_id"),
         # At most one ACTIVE application per (user, job): prevents duplicate auto-applies.
-        # Terminal states (rejected/withdrawn/failed) are excluded so a user may re-apply.
+        # Terminal states (rejected/withdrawn/failed/simulated) are excluded so a user may
+        # re-apply. Keep in sync with migration 0007 and services.application._TERMINAL_STATES.
         Index(
             "uq_app_active_job",
             "user_id",
             "job_id",
             unique=True,
-            sqlite_where=text("status NOT IN ('rejected', 'withdrawn', 'failed')"),
-            postgresql_where=text("status NOT IN ('rejected', 'withdrawn', 'failed')"),
+            sqlite_where=text("status NOT IN ('rejected', 'withdrawn', 'failed', 'simulated')"),
+            postgresql_where=text("status NOT IN ('rejected', 'withdrawn', 'failed', 'simulated')"),
         ),
     )
 
@@ -57,16 +70,16 @@ class Application(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
     cover_letter_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
     # Timestamps
-    applied_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    response_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    applied_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    response_date: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
     # Metadata
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
-    browser_screenshots: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    browser_screenshots: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)
 
     # Relationships
-    job: Mapped["Job"] = relationship(back_populates="applications")  # noqa: F821
-    resume: Mapped["Resume | None"] = relationship(back_populates="applications")  # noqa: F821
+    job: Mapped["Job"] = relationship(back_populates="applications")
+    resume: Mapped["Resume | None"] = relationship(back_populates="applications")
 
     def __repr__(self) -> str:
         return f"<Application(id={self.id}, job_id={self.job_id}, status='{self.status}')>"

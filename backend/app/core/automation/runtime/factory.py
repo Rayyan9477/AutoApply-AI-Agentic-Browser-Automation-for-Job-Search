@@ -65,11 +65,23 @@ def build_apply_agent(
     profile: Any,
     tools: Any | None = None,
     extend_system_message: str = "",
+    available_file_paths: list[str] | None = None,
 ) -> Any:
-    """Build the apply ``Agent`` with the typed ``ApplicationResult`` output schema."""
+    """Build the apply ``Agent`` with the typed ``ApplicationResult`` output schema.
+
+    ``available_file_paths`` whitelists local files the agent may upload: browser-use 0.11.5's
+    ``upload_file`` action refuses any path not listed there, so the résumé must be passed.
+
+    browser-use cancels any step that runs past ``step_timeout``. With custom ``tools`` (the
+    ``request_human_help`` action blocks on the user for up to ``intervention_timeout_s``), the
+    step budget is widened by that wait so a pending CAPTCHA/2FA answer isn't cut short.
+    """
     from browser_use import Agent, BrowserSession
 
     settings = get_settings().browser
+    step_timeout = settings.step_timeout
+    if tools is not None:
+        step_timeout += settings.intervention_timeout_s
     session = BrowserSession(browser_profile=profile)
     return Agent(
         task=task,
@@ -78,5 +90,7 @@ def build_apply_agent(
         tools=tools,
         output_model_schema=ApplicationResult,
         max_failures=settings.max_failures,
+        step_timeout=step_timeout,
         extend_system_message=extend_system_message,
+        available_file_paths=available_file_paths,
     )

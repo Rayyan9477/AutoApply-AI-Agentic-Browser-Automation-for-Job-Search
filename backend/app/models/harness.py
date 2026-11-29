@@ -1,11 +1,11 @@
 """Self-evolving harness models: run trajectories, verdicts, diagnoses, skills, issues."""
 
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
     JSON,
     Boolean,
-    DateTime,
     Float,
     ForeignKey,
     Index,
@@ -16,7 +16,14 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.models.base import Base, TenantMixin, TimestampMixin, UUIDPrimaryKeyMixin, pg_enum
+from app.models.base import (
+    Base,
+    TenantMixin,
+    TimestampMixin,
+    UTCDateTime,
+    UUIDPrimaryKeyMixin,
+    pg_enum,
+)
 from app.models.enums import FailureClass, RunVerdictResult, SkillStatus
 
 
@@ -28,8 +35,8 @@ class RunTrajectory(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
 
     application_id: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     platform: Mapped[str] = mapped_column(String(50), nullable=False)
-    steps: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
-    screenshots: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    steps: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
+    screenshots: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
     agent_self_report: Mapped[str | None] = mapped_column(Text, nullable=True)
     tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
@@ -68,24 +75,24 @@ class RunDiagnosis(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
         pg_enum(FailureClass, "failure_class"), nullable=False
     )
     root_cause: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    signals: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    signals: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     suggested_action: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
 
-class DomainSkill(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """Distilled, shared site knowledge (institutional memory). Not tenant-scoped — it is
-    curated cross-user knowledge, PII-gated before storage, scored, and versioned."""
+class DomainSkill(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
+    """Distilled site knowledge, PER USER and never shared across tenants (a shared table
+    was a cross-tenant prompt-injection/privacy channel). PII-gated, scored, versioned."""
 
     __tablename__ = "domain_skills"
     __table_args__ = (
-        Index("ix_domain_skill_domain_status", "domain", "status"),
-        UniqueConstraint("domain", "version", name="uq_domain_skill_version"),
+        Index("ix_domain_skill_user_domain_status", "user_id", "domain", "status"),
+        UniqueConstraint("user_id", "domain", "version", name="uq_domain_skill_user_version"),
     )
 
     domain: Mapped[str] = mapped_column(String(100), nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    meta: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[SkillStatus] = mapped_column(
         pg_enum(SkillStatus, "skill_status"), nullable=False, default=SkillStatus.ACTIVE
@@ -116,7 +123,7 @@ class SystemIssue(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     user_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     category: Mapped[str] = mapped_column(String(50), nullable=False)
     severity: Mapped[str] = mapped_column(String(20), nullable=False, default="warning")
-    signals: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    signals: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     diagnosis: Mapped[str] = mapped_column(Text, nullable=False, default="")
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="open")
-    detected_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    detected_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)

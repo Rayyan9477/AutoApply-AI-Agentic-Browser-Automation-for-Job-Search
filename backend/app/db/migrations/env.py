@@ -2,14 +2,18 @@
 
 import asyncio
 from logging.config import fileConfig
+from typing import Any, Literal
 
 import alembic_postgresql_enum  # noqa: F401  # registers enum autogenerate/sync hooks
 from alembic import context
+from alembic.autogenerate.api import AutogenContext
 from sqlalchemy import pool
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.config.settings import get_settings
 from app.models import Base
+from app.models.base import UTCDateTime
 
 # Alembic Config object
 config = context.config
@@ -26,6 +30,14 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def render_item(type_: str, obj: Any, autogen_context: AutogenContext) -> str | Literal[False]:
+    """Render ``UTCDateTime`` as plain ``sa.DateTime()`` so autogenerate never emits
+    ``app.models.base.UTCDateTime()`` (the physical type is a naive DateTime)."""
+    if type_ == "type" and isinstance(obj, UTCDateTime):
+        return "sa.DateTime()"
+    return False
+
+
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode.
 
@@ -40,13 +52,14 @@ def run_migrations_offline() -> None:
         compare_type=True,
         compare_server_default=True,
         render_as_batch=True,
+        render_item=render_item,
     )
 
     with context.begin_transaction():
         context.run_migrations()
 
 
-def do_run_migrations(connection) -> None:  # noqa: ANN001
+def do_run_migrations(connection: Connection) -> None:
     """Execute migrations with the given connection."""
     context.configure(
         connection=connection,
@@ -54,6 +67,7 @@ def do_run_migrations(connection) -> None:  # noqa: ANN001
         compare_type=True,
         compare_server_default=True,
         render_as_batch=True,
+        render_item=render_item,
     )
 
     with context.begin_transaction():

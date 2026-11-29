@@ -1,6 +1,7 @@
 """Async SQLAlchemy engine and session factory."""
 
 from collections.abc import AsyncGenerator
+from typing import Any
 
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -12,10 +13,23 @@ from app.config.settings import get_settings
 
 _settings = get_settings()
 
+
+def engine_kwargs(database_url: str) -> dict[str, Any]:
+    """Extra engine kwargs per dialect.
+
+    asyncpg sessions are pinned to UTC so ``server_default=func.now()`` writes UTC into the
+    naive-UTC timestamp columns regardless of the server's configured time zone.
+    """
+    if database_url.startswith("postgresql+asyncpg"):
+        return {"connect_args": {"server_settings": {"timezone": "UTC"}}}
+    return {}
+
+
 engine = create_async_engine(
     _settings.database_url,
     echo=_settings.environment.value == "development",
     pool_pre_ping=True,
+    **engine_kwargs(_settings.database_url),
 )
 
 async_session_factory = async_sessionmaker(

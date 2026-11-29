@@ -1,4 +1,5 @@
-"""Storage backend factory (local now; S3 deferred to Phase 4)."""
+"""Storage backend factory: local FS or any S3-compatible store (``STORAGE__PROVIDER=s3``:
+AWS S3, Cloudflare R2, B2, MinIO)."""
 
 from __future__ import annotations
 

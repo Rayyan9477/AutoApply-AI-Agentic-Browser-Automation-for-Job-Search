@@ -1,10 +1,11 @@
 """SQLAlchemy declarative base and shared mixins."""
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum
+from typing import Any, overload
 
-from sqlalchemy import DateTime, ForeignKey, String, func
+from sqlalchemy import DateTime, ForeignKey, String, TypeDecorator, func
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.orm import DeclarativeBase, Mapped, declared_attr, mapped_column
 
@@ -28,6 +29,42 @@ def pg_enum(py_enum: type[Enum], name: str) -> SAEnum:
         values_callable=lambda enum: [member.value for member in enum],
         validate_strings=True,
     )
+
+
+@overload
+def to_naive_utc(value: datetime) -> datetime: ...
+
+
+@overload
+def to_naive_utc(value: None) -> None: ...
+
+
+def to_naive_utc(value: datetime | None) -> datetime | None:
+    """Naive-UTC form of ``value``: an aware value is converted to UTC then stripped.
+
+    Naive input is assumed to already be UTC and returned unchanged. ``None`` passes through.
+    """
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone(UTC).replace(tzinfo=None)
+
+
+class UTCDateTime(TypeDecorator[datetime]):
+    """A ``timestamp without time zone`` column that always stores naive UTC.
+
+    Aware values are converted to UTC on bind (ORM writes, bulk ``values()`` and WHERE
+    comparison parameters alike), so asyncpg never sees an aware datetime. Reads return the
+    stored naive-UTC value unchanged. The physical type is unchanged: no migration.
+    """
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: Any) -> datetime | None:
+        return to_naive_utc(value)
+
+    def process_result_value(self, value: datetime | None, dialect: Any) -> datetime | None:
+        return value
 
 
 class TenantMixin:
@@ -58,12 +95,12 @@ class TimestampMixin:
     """Mixin that adds created_at and updated_at timestamp columns."""
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        UTCDateTime,
         server_default=func.now(),
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        UTCDateTime,
         server_default=func.now(),
         onupdate=func.now(),
         nullable=False,
