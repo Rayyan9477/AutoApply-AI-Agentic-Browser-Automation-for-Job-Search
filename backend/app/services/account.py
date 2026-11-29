@@ -3,19 +3,25 @@
 ``delete_user_data`` removes ALL of a user's data — every owned DB row, their stored files
 (storage ``users/{uid}/`` prefix), and their encrypted credentials. Deletes are explicit and
 child-first so they're deterministic on SQLite (no FK-pragma dependency) and Postgres alike.
-Shared, non-tenant data (DomainSkill knowledge) is intentionally NOT removed.
+Per-user DomainSkill rows (and their feedback) are removed too.
 """
 
 from __future__ import annotations
 
 import structlog
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.storage import get_storage, keys
 from app.core.storage.service import StorageService
 from app.models.application import Application
-from app.models.harness import RunDiagnosis, RunTrajectory, RunVerdict
+from app.models.harness import (
+    DomainSkill,
+    RunDiagnosis,
+    RunTrajectory,
+    RunVerdict,
+    SkillFeedback,
+)
 from app.models.job import Job
 from app.models.llm_usage import LLMUsage
 from app.models.platform_session import PlatformSession
@@ -35,6 +41,7 @@ _OWNED_MODELS_IN_DELETE_ORDER = (
     RunVerdict,
     RunDiagnosis,
     RunTrajectory,
+    DomainSkill,
     Application,
     Resume,
     Job,
@@ -63,11 +70,18 @@ async def delete_user_data(db: AsyncSession, user_id: str) -> dict[str, int]:
 
     # 2. DB rows — explicit, child-first, tenant filter bypassed (admin op).
     rows_deleted = 0
+    # SkillFeedback has no user_id: reach it through the user's skills, before the skills.
+    result = await db.execute(
+        delete(SkillFeedback)
+        .where(
+            SkillFeedback.skill_id.in_(select(DomainSkill.id).where(DomainSkill.user_id == user_id))
+        )
+        .execution_options(skip_tenant_filter=True, synchronize_session=False)
+    )
+    rows_deleted += result.rowcount or 0
     for model in _OWNED_MODELS_IN_DELETE_ORDER:
         result = await db.execute(
-            delete(model)
-            .where(model.user_id == user_id)
-            .execution_options(skip_tenant_filter=True)
+            delete(model).where(model.user_id == user_id).execution_options(skip_tenant_filter=True)
         )
         rows_deleted += result.rowcount or 0
     await db.execute(delete(User).where(User.id == user_id))

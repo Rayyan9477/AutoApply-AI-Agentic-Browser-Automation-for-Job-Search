@@ -1,12 +1,23 @@
 """Job listing database model."""
 
 from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, Index, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, Float, Index, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.base import Base, TenantMixin, TimestampMixin, UUIDPrimaryKeyMixin, pg_enum
+from app.models.base import (
+    Base,
+    TenantMixin,
+    TimestampMixin,
+    UTCDateTime,
+    UUIDPrimaryKeyMixin,
+    pg_enum,
+)
 from app.models.enums import JobStatus
+
+if TYPE_CHECKING:
+    from app.models.application import Application
 
 
 class Job(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
@@ -34,12 +45,12 @@ class Job(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
     salary_range: Mapped[str | None] = mapped_column(String(200), nullable=True)
     job_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
     remote: Mapped[bool] = mapped_column(Boolean, default=False)
-    posted_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    posted_date: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     experience_level: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
     # Analysis
     match_score: Mapped[float | None] = mapped_column(Float, nullable=True)
-    skills_required: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    skills_required: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     # Status tracking
     status: Mapped[JobStatus] = mapped_column(
@@ -47,7 +58,7 @@ class Job(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
     )
 
     # Relationships
-    applications: Mapped[list["Application"]] = relationship(  # noqa: F821
+    applications: Mapped[list["Application"]] = relationship(
         back_populates="job",
         cascade="all, delete-orphan",
     )

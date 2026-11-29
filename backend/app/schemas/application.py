@@ -14,16 +14,19 @@ class ApplicationCreate(BaseModel):
     """Request to create a single job application."""
 
     job_id: str
+    # Omitted -> the user's newest base resume with extracted text (if any).
     resume_id: str | None = None
-    apply_mode: ApplyModeEnum = ApplyModeEnum.REVIEW
+    # Omitted -> the user's ``UserSettings.apply_mode``.
+    apply_mode: ApplyModeEnum | None = None
 
 
 class ApplicationBatchCreate(BaseModel):
     """Request to create multiple job applications at once."""
 
     job_ids: list[str] = Field(..., min_length=1)
+    # Omitted fields fall back exactly as in ApplicationCreate.
     resume_id: str | None = None
-    apply_mode: ApplyModeEnum = ApplyModeEnum.REVIEW
+    apply_mode: ApplyModeEnum | None = None
 
 
 class ApplicationBulkApprove(BaseModel):

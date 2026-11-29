@@ -2,10 +2,10 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, UniqueConstraint
+from sqlalchemy import ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.models.base import Base, TimestampMixin, UTCDateTime, UUIDPrimaryKeyMixin
 
 
 class PlatformSession(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -24,6 +24,6 @@ class PlatformSession(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         String(32), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     platform: Mapped[str] = mapped_column(String(50), nullable=False)
-    last_verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     fingerprint_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)

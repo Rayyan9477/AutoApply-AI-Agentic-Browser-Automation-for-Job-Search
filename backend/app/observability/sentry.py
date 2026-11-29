@@ -27,7 +27,7 @@ def init_sentry(component: str) -> bool:
 
     try:
         import sentry_sdk
-    except ImportError:  # pragma: no cover - sentry-sdk is a declared dep
+    except ImportError:  # pragma: no cover - defensive; sentry-sdk is declared in pyproject
         logger.warning("sentry_sdk_not_installed")
         return False
 

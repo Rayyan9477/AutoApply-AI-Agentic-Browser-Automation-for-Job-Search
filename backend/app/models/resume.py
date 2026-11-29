@@ -1,10 +1,15 @@
 """Resume database model."""
 
+from typing import TYPE_CHECKING
+
 from sqlalchemy import Float, ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TenantMixin, TimestampMixin, UUIDPrimaryKeyMixin, pg_enum
 from app.models.enums import ResumeType
+
+if TYPE_CHECKING:
+    from app.models.application import Application
 
 
 class Resume(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
@@ -49,7 +54,7 @@ class Resume(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
         remote_side="Resume.id",
         backref="tailored_versions",
     )
-    applications: Mapped[list["Application"]] = relationship(  # noqa: F821
+    applications: Mapped[list["Application"]] = relationship(
         back_populates="resume",
     )
 

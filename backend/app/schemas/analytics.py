@@ -17,6 +17,15 @@ class DashboardStats(BaseModel):
     total_llm_cost_usd: float = 0.0
 
 
+class LLMBudgetStatus(BaseModel):
+    """The user's month-to-date LLM spend against the monthly cap (UTC calendar month)."""
+
+    limit_usd: float
+    spent_usd: float
+    remaining_usd: float | None = None  # null when the cap is disabled (limit 0)
+    resets_at: str  # ISO-8601 UTC instant the budget resets
+
+
 class ApplicationFunnelData(BaseModel):
     """Application funnel stage counts."""
 

@@ -6,10 +6,11 @@ Provides aggregated statistics for the dashboard UI.
 from typing import Any
 
 import structlog
+from sqlalchemy import Select, cast, func, select
 from sqlalchemy import String as SAString
-from sqlalchemy import cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.llm.budget import budget_status, month_start_utc
 from app.models.application import Application
 from app.models.enums import ApplicationStatus
 from app.models.job import Job
@@ -18,6 +19,7 @@ from app.schemas.analytics import (
     ApplicationFunnelData,
     ATSScoreDistribution,
     DashboardStats,
+    LLMBudgetStatus,
     LLMUsageStats,
     TimelineEntry,
 )
@@ -34,6 +36,8 @@ _FUNNEL_STAGES = [
     ApplicationStatus.OFFER,
     ApplicationStatus.REJECTED,
     ApplicationStatus.WITHDRAWN,
+    # Its own stage: a simulated run (live apply off) is never counted as applied.
+    ApplicationStatus.SIMULATED,
 ]
 
 
@@ -52,7 +56,7 @@ async def get_dashboard_stats(db: AsyncSession) -> DashboardStats:
     total_apps_result = await db.execute(select(func.count(Application.id)))
     total_apps = total_apps_result.scalar() or 0
 
-    def _count_status(status: str):  # noqa: ANN202
+    def _count_status(status: str) -> Select[tuple[int]]:
         return select(func.count(Application.id)).where(
             Application.status == status,
         )
@@ -69,7 +73,9 @@ async def get_dashboard_stats(db: AsyncSession) -> DashboardStats:
     avg_ats = avg_ats_result.scalar() or 0.0
 
     llm_cost_result = await db.execute(
-        select(func.coalesce(func.sum(LLMUsage.cost_usd), 0.0)),
+        select(func.coalesce(func.sum(LLMUsage.cost_usd), 0.0)).where(
+            LLMUsage.created_at >= month_start_utc()  # month-to-date, like the budget
+        ),
     )
     total_llm_cost = llm_cost_result.scalar() or 0.0
 
@@ -86,6 +92,17 @@ async def get_dashboard_stats(db: AsyncSession) -> DashboardStats:
     )
 
 
+async def get_llm_budget(db: AsyncSession, user_id: str) -> LLMBudgetStatus:
+    """The user's month-to-date LLM spend vs the monthly cap."""
+    status = await budget_status(db, user_id)
+    return LLMBudgetStatus(
+        limit_usd=status.limit_usd,
+        spent_usd=round(status.spent_usd, 4),
+        remaining_usd=None if status.remaining_usd is None else round(status.remaining_usd, 4),
+        resets_at=status.resets_at.isoformat() + "Z",
+    )
+
+
 async def get_funnel(db: AsyncSession) -> list[ApplicationFunnelData]:
     """Get application funnel stage counts.
 
@@ -96,14 +113,12 @@ async def get_funnel(db: AsyncSession) -> list[ApplicationFunnelData]:
         List of funnel stage data.
     """
     result = await db.execute(
-        select(Application.status, func.count(Application.id))
-        .group_by(Application.status),
+        select(Application.status, func.count(Application.id)).group_by(Application.status),
     )
     counts = {row[0]: row[1] for row in result.all()}
 
     return [
-        ApplicationFunnelData(stage=stage, count=counts.get(stage, 0))
-        for stage in _FUNNEL_STAGES
+        ApplicationFunnelData(stage=stage, count=counts.get(stage, 0)) for stage in _FUNNEL_STAGES
     ]
 
 
@@ -182,6 +197,7 @@ async def get_timeline(db: AsyncSession) -> list[TimelineEntry]:
     Returns:
         Daily timeline entries.
     """
+
     async def _per_day(col: Any, *, only_non_null: bool = False) -> dict[str, int]:
         # Truncate to the day (YYYY-MM-DD) IN SQL so each day is one group; grouping by the
         # full timestamp would make every row its own group and the dict would overwrite
