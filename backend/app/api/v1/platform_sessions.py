@@ -10,12 +10,15 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser, get_db
+from app.core.automation.gate import FeatureGateRoute, require_platform_sessions_enabled
 from app.core.exceptions import RecordNotFoundError
 from app.schemas.platform_session import PlatformSessionImport, PlatformSessionResponse
 from app.services import platform_session as service
 
 logger = structlog.get_logger(__name__)
-router = APIRouter()
+router = APIRouter(
+    route_class=FeatureGateRoute, dependencies=[Depends(require_platform_sessions_enabled)]
+)
 
 
 @router.post(

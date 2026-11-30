@@ -8,6 +8,7 @@ from app.api.v1.analytics import router as analytics_router
 from app.api.v1.applications import router as applications_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.jobs import router as jobs_router
+from app.api.v1.meta import router as meta_router
 from app.api.v1.platform_sessions import router as platform_sessions_router
 from app.api.v1.resumes import router as resumes_router
 from app.api.v1.settings import router as settings_router
@@ -16,6 +17,9 @@ v1_router = APIRouter()
 
 # Auth routes are public (no guard).
 v1_router.include_router(auth_router, prefix="/auth", tags=["Auth"])
+
+# Meta is public (feature flags for the pre-login UI).
+v1_router.include_router(meta_router, prefix="/meta", tags=["Meta"])
 
 # All other routers require an authenticated user (router-level guard).
 _auth = [Depends(get_current_user)]

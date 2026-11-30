@@ -10,7 +10,7 @@ from typing import Any
 import structlog
 from arq.connections import ArqRedis
 from fastapi import APIRouter, Depends, Query, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
@@ -41,6 +41,10 @@ router = APIRouter()
 
 # Apply dispatch + cover-letter generation trigger LLM/browser work — cap per-client rate.
 _COSTLY = Depends(rate_limit(30, 60))
+
+
+def _live_apply_disabled(exc: dispatch.LiveApplyDisabledError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc), "code": exc.code})
 
 
 @router.post(
@@ -114,7 +118,10 @@ async def bulk_approve(
     pool: ArqRedis | None = Depends(get_arq_pool),
 ) -> dict[str, Any]:
     """Approve a set of the current user's staged applications and enqueue them together."""
-    count = await dispatch.bulk_approve(db, pool, data.application_ids)
+    try:
+        count = await dispatch.bulk_approve(db, pool, data.application_ids)
+    except dispatch.LiveApplyDisabledError as exc:
+        return _live_apply_disabled(exc)  # type: ignore[return-value]
     return {"approved": count}
 
 
@@ -140,6 +147,10 @@ async def approve_application(
     pool: ArqRedis | None = Depends(get_arq_pool),
 ) -> ApplicationResponse:
     """Approve a pending application and enqueue it for automated submission."""
+    try:
+        dispatch.require_live_apply()
+    except dispatch.LiveApplyDisabledError as exc:
+        return _live_apply_disabled(exc)  # type: ignore[return-value]
     app = await app_service.approve_application(db, app_id)
     # A stored result from an earlier run would make Arq drop this enqueue silently.
     await dispatch.forget_finished_apply(pool, app.id)

@@ -3,12 +3,13 @@
 from collections.abc import AsyncGenerator
 from typing import Annotated
 
+import structlog
 from fastapi import Depends
 from fastapi.security import OAuth2PasswordBearer
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import AuthError, AuthorizationError
+from app.core.exceptions import AuthError, AuthorizationError, AutoApplyError
 from app.core.security import decode_token
 from app.db.redis import get_redis as _get_redis
 from app.db.session import async_session_factory
@@ -16,7 +17,22 @@ from app.db.session import get_db as _get_db
 from app.db.tenant import current_user_id
 from app.models.user import User
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=True)
+logger = structlog.get_logger(__name__)
+
+# auto_error=False so a missing header goes through the same uniform 401 as every other failure.
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
+
+
+class NotAuthenticatedError(AutoApplyError):
+    """Uniform authentication failure: one body for every cause (no account/token oracle).
+
+    The specific reason is logged server-side only; ``main`` maps this to 401 with
+    ``WWW-Authenticate: Bearer``.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__("Not authenticated", code="NOT_AUTHENTICATED")
+        self.reason = reason
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
@@ -31,18 +47,32 @@ def get_redis() -> Redis | None:
 
 
 async def get_current_user(
-    token: Annotated[str, Depends(oauth2_scheme)],
+    token: Annotated[str | None, Depends(oauth2_scheme)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> User:
     """Resolve the authenticated, active, non-deleted user from a bearer token."""
-    payload = decode_token(token, expected_type="access")
+    if not token:
+        raise _unauthenticated("missing_token")
+    try:
+        payload = decode_token(token, expected_type="access")
+    except AuthError as exc:
+        raise _unauthenticated(exc.message) from exc
     sub = payload.get("sub")
     if not isinstance(sub, str):
-        raise AuthError("Invalid token subject")
+        raise _unauthenticated("invalid_subject")
     user = await db.get(User, sub)
-    if user is None or not user.is_active or user.deleted_at is not None:
-        raise AuthError("Invalid or inactive user")
+    if user is None:
+        raise _unauthenticated("unknown_user")
+    if not user.is_active:
+        raise _unauthenticated("inactive_user")
+    if user.deleted_at is not None:
+        raise _unauthenticated("deleted_user")
     return user
+
+
+def _unauthenticated(reason: str) -> NotAuthenticatedError:
+    logger.info("auth_rejected", reason=reason)
+    return NotAuthenticatedError(reason)
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 
@@ -31,7 +31,6 @@ router = APIRouter()
 # Per-client rate cap on the costly LLM/CPU-backed endpoints (BYO-key cost + DoS guard).
 _COSTLY = Depends(rate_limit(30, 60))
 
-MAX_UPLOAD_SIZE = 10 * 1024 * 1024  # 10 MB
 ALLOWED_EXTENSIONS = {".pdf", ".docx"}
 ALLOWED_MIME_TYPES = {
     "application/pdf",
@@ -43,13 +42,14 @@ ALLOWED_MIME_TYPES = {
     "/upload",
     response_model=ResumeUploadResponse,
     status_code=201,
+    dependencies=[Depends(rate_limit(10, 60))],
     summary="Upload a resume file",
 )
 async def upload_resume(
     file: UploadFile,
     user: CurrentUser,
     db: AsyncSession = Depends(get_tenant_db),
-) -> ResumeUploadResponse:
+) -> ResumeUploadResponse | JSONResponse:
     """Upload a PDF or DOCX resume for parsing and storage."""
     # Validate file extension
     file_ext = Path(file.filename or "").suffix.lower()
@@ -66,16 +66,12 @@ async def upload_resume(
             detail=f"Invalid file type: {file.content_type}",
         )
 
-    # Validate file size by reading in chunks to avoid loading huge files into memory
-    size = 0
-    chunk_size = 64 * 1024  # 64KB
-    while chunk := await file.read(chunk_size):
-        size += len(chunk)
-        if size > MAX_UPLOAD_SIZE:
-            raise HTTPException(status_code=413, detail="File too large. Max 10MB.")
-    await file.seek(0)
-
-    return await resume_service.upload_resume(db, file, user.id)
+    try:
+        return await resume_service.upload_resume(db, file, user.id)
+    except resume_service.ResumeUploadError as exc:
+        return JSONResponse(
+            status_code=exc.status_code, content={"detail": exc.message, "code": exc.code}
+        )
 
 
 @router.get(

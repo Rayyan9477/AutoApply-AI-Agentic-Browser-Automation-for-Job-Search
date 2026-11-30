@@ -5,14 +5,14 @@ from typing import Annotated
 
 import structlog
 from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError as DBIntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser, get_db
-from app.config.settings import Environment, get_settings
-from app.core.exceptions import AuthError, IntegrityError
+from app.config.settings import Environment, RegistrationMode, get_settings
 from app.core.ratelimit import rate_limit
 from app.core.security import (
     create_access_token,
@@ -26,6 +26,7 @@ from app.models.base import generate_uuid
 from app.models.refresh_token import RefreshToken
 from app.models.user import User
 from app.schemas.auth import (
+    AcceptTermsRequest,
     ForgotPasswordRequest,
     MessageResponse,
     RegisterRequest,
@@ -34,6 +35,8 @@ from app.schemas.auth import (
     UserResponse,
     WSTicketResponse,
 )
+from app.services import account as account_service
+from app.services import invites as invite_service
 from app.services import password_reset as password_reset_service
 
 logger = structlog.get_logger(__name__)
@@ -56,6 +59,42 @@ def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
         samesite="strict",
         path=_REFRESH_PATH,
         max_age=auth.refresh_token_expire_days * 86400,
+    )
+
+
+def _refusal(code: str, message: str) -> JSONResponse:
+    """403 body in the shared ``{detail, code}`` error shape."""
+    return JSONResponse(status_code=403, content={"detail": message, "code": code})
+
+
+def _auth_failure(code: str, message: str) -> JSONResponse:
+    """401 body in the shared ``{detail, code}`` shape; one message per failure class so the
+    response never reveals which check failed (account existence, token state, reuse)."""
+    return JSONResponse(status_code=401, content={"detail": message, "code": code})
+
+
+_BAD_CREDENTIALS = ("INVALID_CREDENTIALS", "Incorrect email or password.")
+_SESSION_EXPIRED = ("SESSION_EXPIRED", "Your session has expired. Please sign in again.")
+
+
+def _registration_failed() -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": "We couldn't create an account with those details. "
+            "Try signing in or resetting your password.",
+            "code": "REGISTRATION_FAILED",
+        },
+    )
+
+
+def _terms_refusal() -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": "You must accept the current Terms and confirm you are 18 or older.",
+            "code": "TERMS_NOT_ACCEPTED",
+        },
     )
 
 
@@ -90,24 +129,55 @@ async def _issue_session(
 async def register(
     data: RegisterRequest,
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> UserResponse:
-    """Create a new user account."""
-    existing = (await db.execute(select(User).where(User.email == data.email))).scalar_one_or_none()
+) -> UserResponse | JSONResponse:
+    """Create a new user account, subject to ``registration_mode`` (open | invite | closed)."""
+    mode = get_settings().registration_mode
+    if mode == RegistrationMode.CLOSED:
+        return _refusal("REGISTRATION_CLOSED", "Registration is closed.")
+    if mode == RegistrationMode.INVITE and not (data.invite_code or "").strip():
+        return _refusal("INVITE_REQUIRED", "Registration is by invitation only.")
+
+    if not (
+        data.accept_terms
+        and data.age_confirmed
+        and data.terms_version == get_settings().legal.terms_version
+    ):
+        return _terms_refusal()
+
+    email = invite_service.normalize_email(data.email)
+    invite_id: str | None = None
+    if mode == RegistrationMode.INVITE:
+        # Validated BEFORE the duplicate-email lookup so an invalid code answers identically
+        # whether or not the email has an account (no enumeration without a valid invite).
+        # Consumed in the same transaction as the user insert; any later failure rolls it back.
+        try:
+            invite_id = await invite_service.consume_invite(db, data.invite_code or "", email)
+        except invite_service.RegistrationRefusedError as exc:
+            await db.rollback()
+            return _refusal(exc.code, exc.message)
+    existing = (
+        await db.execute(select(User.id).where(func.lower(User.email) == email.lower()).limit(1))
+    ).first()
     if existing is not None:
-        raise IntegrityError("Email already registered")
+        await db.rollback()  # un-consumes the invite
+        return _registration_failed()
     user = User(
-        email=data.email,
+        email=email,
         hashed_password=hash_password(data.password),
         full_name=data.full_name,
+        terms_version=data.terms_version,
+        terms_accepted_at=datetime.now(UTC),
+        age_attested_at=datetime.now(UTC),
+        invited_by_code_id=invite_id,
     )
     db.add(user)
     try:
         await db.commit()
-    except DBIntegrityError as exc:
+    except DBIntegrityError:
         # Two concurrent registrations for the same email both pass the check above; the loser's
         # unique-constraint violation becomes a clean 409 rather than an uncaught 500.
         await db.rollback()
-        raise IntegrityError("Email already registered") from exc
+        return _registration_failed()
     await db.refresh(user)
     logger.info("user_registered", user_id=user.id)
     return UserResponse.model_validate(user)
@@ -118,14 +188,14 @@ async def login(
     form: Annotated[OAuth2PasswordRequestForm, Depends()],
     db: Annotated[AsyncSession, Depends(get_db)],
     response: Response,
-) -> TokenResponse:
+) -> TokenResponse | JSONResponse:
     """Authenticate (OAuth2 password flow) and return an access token."""
-    user = (await db.execute(select(User).where(User.email == form.username))).scalar_one_or_none()
+    user = await password_reset_service.find_user_by_email(db, form.username)
     # Always run the (slow) Argon2 verification — against DUMMY_HASH when the email is
     # unknown — so the response time does not reveal whether an account exists.
     pw_ok = verify_password(form.password, user.hashed_password if user else None)
     if user is None or not pw_ok or not user.is_active or user.deleted_at is not None:
-        raise AuthError("Invalid credentials")
+        return _auth_failure(*_BAD_CREDENTIALS)
 
     access = await _issue_session(db, user, response)
     logger.info("user_login", user_id=user.id)
@@ -142,7 +212,9 @@ async def forgot_password(
     Always returns the same body regardless of whether the email exists, so it can't be used
     to enumerate accounts.
     """
-    await password_reset_service.request_password_reset(db, data.email)
+    await password_reset_service.request_password_reset(
+        db, invite_service.normalize_email(data.email)
+    )
     return MessageResponse(
         message="If that email is registered, a password-reset link is on its way."
     )
@@ -165,7 +237,7 @@ async def refresh(
     request: Request,
     response: Response,
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> TokenResponse:
+) -> TokenResponse | JSONResponse:
     """Rotate the refresh token and issue a new access token.
 
     Single-use with reuse-detection: presenting an already-used or revoked token revokes
@@ -173,17 +245,17 @@ async def refresh(
     """
     raw = request.cookies.get(_REFRESH_COOKIE)
     if not raw:
-        raise AuthError("Missing refresh token")
+        return _auth_failure(*_SESSION_EXPIRED)
 
     row = (
         await db.execute(select(RefreshToken).where(RefreshToken.token_hash == hash_token(raw)))
     ).scalar_one_or_none()
     if row is None:
-        raise AuthError("Invalid refresh token")
+        return _auth_failure(*_SESSION_EXPIRED)
 
     expires = row.expires_at if row.expires_at.tzinfo else row.expires_at.replace(tzinfo=UTC)
     if expires < datetime.now(UTC):
-        raise AuthError("Refresh token expired")
+        return _auth_failure(*_SESSION_EXPIRED)
 
     # Atomically claim the token (used False -> True). This single conditional UPDATE
     # closes the check-then-set TOCTOU race: only one of two concurrent refreshes presenting
@@ -200,18 +272,16 @@ async def refresh(
     )
     if claim.rowcount == 0:
         await db.execute(
-            update(RefreshToken)
-            .where(RefreshToken.family_id == row.family_id)
-            .values(revoked=True)
+            update(RefreshToken).where(RefreshToken.family_id == row.family_id).values(revoked=True)
         )
         await db.commit()
         _clear_refresh_cookie(response)
         logger.warning("refresh_token_reuse_detected", user_id=row.user_id, family=row.family_id)
-        raise AuthError("Refresh token reuse detected")
+        return _auth_failure(*_SESSION_EXPIRED)
 
     user = await db.get(User, row.user_id)
     if user is None or not user.is_active or user.deleted_at is not None:
-        raise AuthError("Invalid or inactive user")
+        return _auth_failure(*_SESSION_EXPIRED)
 
     access = await _issue_session(db, user, response, family_id=row.family_id)
     return TokenResponse(access_token=access)
@@ -250,6 +320,7 @@ async def delete_account(
     db_user = await db.get(User, user.id)
     if db_user is not None and db_user.deleted_at is None:
         db_user.deleted_at = datetime.now(UTC)
+        await account_service.revoke_user_access(db, user.id)
         await db.execute(
             update(RefreshToken).where(RefreshToken.user_id == user.id).values(revoked=True)
         )
@@ -261,6 +332,25 @@ async def delete_account(
 @router.get("/me", response_model=UserResponse)
 async def me(user: CurrentUser) -> UserResponse:
     """Return the authenticated user."""
+    return UserResponse.model_validate(user)
+
+
+@router.post(
+    "/accept-terms", response_model=UserResponse, responses={422: {"description": "Wrong version"}}
+)
+async def accept_terms(
+    data: AcceptTermsRequest,
+    user: CurrentUser,
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> UserResponse | JSONResponse:
+    """Record acceptance of the current terms version for the signed-in user."""
+    if data.terms_version != get_settings().legal.terms_version:
+        return _terms_refusal()
+    user.terms_version = data.terms_version
+    user.terms_accepted_at = datetime.now(UTC)
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
     return UserResponse.model_validate(user)
 
 

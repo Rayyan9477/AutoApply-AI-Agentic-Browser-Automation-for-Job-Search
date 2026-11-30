@@ -5,11 +5,13 @@ from typing import Any
 import structlog
 from arq.connections import ArqRedis
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser, get_redis, get_tenant_db
 from app.config.constants import DEFAULT_PAGE_SIZE
+from app.core.automation.gate import FeatureGateRoute
 from app.core.ratelimit import rate_limit
 from app.db.arq import get_arq_pool
 from app.schemas.job import (
@@ -21,9 +23,10 @@ from app.schemas.job import (
 )
 from app.services import job_search as job_service
 from app.services.dispatch import get_search_status
+from app.services.exa_quota import ExaQuotaError
 
 logger = structlog.get_logger(__name__)
-router = APIRouter()
+router = APIRouter(route_class=FeatureGateRoute)
 
 # Job search fans out to browser automation / Exa — cap per-client rate.
 _COSTLY = Depends(rate_limit(30, 60))
@@ -47,7 +50,12 @@ async def search_jobs(
     (``search_id`` + ``pending_boards``; progress over the WebSocket and
     ``GET /jobs/search/{search_id}``), otherwise inline as before.
     """
-    return await job_service.search_jobs(db, request, user.id, pool)
+    try:
+        return await job_service.search_jobs(db, request, user.id, pool)
+    except ExaQuotaError as exc:
+        return JSONResponse(  # type: ignore[return-value]
+            status_code=429, content={"detail": exc.message, "code": exc.code}
+        )
 
 
 @router.get("/search/{search_id}", summary="Status of a background board search")

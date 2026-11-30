@@ -3,7 +3,7 @@
 from enum import StrEnum
 from functools import lru_cache
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +21,14 @@ class Environment(StrEnum):
     DEVELOPMENT = "development"
     STAGING = "staging"
     PRODUCTION = "production"
+
+
+class RegistrationMode(StrEnum):
+    """Who may create an account."""
+
+    OPEN = "open"
+    INVITE = "invite"
+    CLOSED = "closed"
 
 
 class LLMSettings(BaseSettings):
@@ -53,9 +61,14 @@ class LLMSettings(BaseSettings):
     mantle_api_base: str = ""
     # Per-user cap on the UTC calendar month's LLM spend (USD). ``<= 0`` disables enforcement.
     # Soft cap: one in-flight call or run may overshoot it.
-    user_monthly_budget_usd: float = Field(default=5.0)
+    user_monthly_budget_usd: float = Field(default=2.0)
+    # Platform-wide cap on the UTC calendar month's LLM spend (USD). ``<= 0`` disables it.
+    platform_monthly_budget_usd: float = Field(default=50.0)
+    # If the platform-spend lookup fails: True lets the call through, False blocks it.
+    # Must stay False in production (enforced by Settings.production_problems).
+    platform_budget_fail_open: bool = False
 
-    @field_validator("user_monthly_budget_usd")
+    @field_validator("user_monthly_budget_usd", "platform_monthly_budget_usd")
     @classmethod
     def validate_budget(cls, v: float) -> float:
         """Clamp a negative budget to 0 (disabled)."""
@@ -117,6 +130,9 @@ class AuthSettings(BaseSettings):
     ws_ticket_expire_seconds: int = 60
 
 
+_REAL_EMAIL_PROVIDERS = frozenset({"smtp"})  # extend when an SES mailer lands
+
+
 class EmailSettings(BaseSettings):
     """Transactional email (password reset). Defaults to the ``log`` provider, which writes the
     would-be email to the logs so the flow is fully functional in dev/CI without a mail server.
@@ -169,6 +185,41 @@ class StorageSettings(BaseSettings):
     secret_access_key: SecretStr = SecretStr("")
 
 
+class ExaSettings(BaseSettings):
+    """Exa job-search quotas (the API key itself is ``Settings.exa_api_key``)."""
+
+    model_config = SettingsConfigDict(env_prefix="EXA__")
+
+    daily_searches_per_user: int = 25
+
+
+class FeaturesSettings(BaseSettings):
+    """Server-side kill switches for risky features (off unless explicitly enabled)."""
+
+    model_config = SettingsConfigDict(env_prefix="FEATURES__")
+
+    board_search: bool = False
+    session_import: bool = False
+
+
+class LimitsSettings(BaseSettings):
+    """Request/upload/quota limits."""
+
+    model_config = SettingsConfigDict(env_prefix="LIMITS__")
+
+    max_body_bytes: int = 262144
+    max_upload_bytes: int = 10485760
+    max_resumes_per_user: int = 20
+
+
+class LegalSettings(BaseSettings):
+    """Legal document versions."""
+
+    model_config = SettingsConfigDict(env_prefix="LEGAL__")
+
+    terms_version: str = "2026-11-30"
+
+
 class Settings(BaseSettings):
     """Root application settings."""
 
@@ -200,6 +251,15 @@ class Settings(BaseSettings):
     secrets: SecretsSettings = SecretsSettings()
     storage: StorageSettings = StorageSettings()
     email: EmailSettings = EmailSettings()
+    exa: ExaSettings = ExaSettings()
+    features: FeaturesSettings = FeaturesSettings()
+    limits: LimitsSettings = LimitsSettings()
+    legal: LegalSettings = LegalSettings()
+
+    # Sign-up gating: defaults to ``invite`` in production unless set explicitly.
+    registration_mode: RegistrationMode = RegistrationMode.OPEN
+    registration_allow_open_in_prod: bool = False
+    support_email: str = ""
 
     # Job discovery
     exa_api_key: SecretStr = SecretStr("")
@@ -212,6 +272,48 @@ class Settings(BaseSettings):
     def validate_log_level(cls, v: str) -> str:
         """Normalize log level to uppercase."""
         return v.upper()
+
+    @model_validator(mode="after")
+    def _default_registration_mode(self) -> "Settings":
+        """Production defaults to invite-only unless REGISTRATION_MODE was set explicitly."""
+        if (
+            self.environment == Environment.PRODUCTION
+            and "registration_mode" not in self.model_fields_set
+        ):
+            self.registration_mode = RegistrationMode.INVITE
+        return self
+
+    def production_problems(self) -> list[str]:
+        """Release-hardening misconfigurations that must block a production boot."""
+        if self.environment != Environment.PRODUCTION:
+            return []
+        problems: list[str] = []
+        # Fail closed: the mailer only sends real mail for exactly "smtp"; every other value
+        # falls back to the log provider, which writes the reset link into the logs.
+        if self.email.provider not in _REAL_EMAIL_PROVIDERS:
+            problems.append(
+                "EMAIL__PROVIDER must be a real provider (exactly 'smtp') in production"
+            )
+        if self.registration_mode == RegistrationMode.OPEN and not (
+            self.registration_allow_open_in_prod
+        ):
+            problems.append(
+                "REGISTRATION_MODE=open requires REGISTRATION_ALLOW_OPEN_IN_PROD=true in production"
+            )
+        if self.llm.platform_budget_fail_open:
+            problems.append("LLM__PLATFORM_BUDGET_FAIL_OPEN must be false in production")
+        if self.llm.platform_monthly_budget_usd <= 0:
+            problems.append(
+                "LLM__PLATFORM_MONTHLY_BUDGET_USD must be > 0 in production (spend ceiling)"
+            )
+        # Exa is the only job-search source in production; without a key search is dead.
+        if not self.exa_api_key.get_secret_value().strip():
+            problems.append("EXA_API_KEY must be set in production (Exa is the only search source)")
+        if not self.metrics_token.get_secret_value().strip():
+            problems.append("METRICS_TOKEN must be set in production")
+        if not self.email.frontend_base_url.strip().lower().startswith("https://"):
+            problems.append("EMAIL__FRONTEND_BASE_URL must be an https:// URL in production")
+        return problems
 
 
 @lru_cache(maxsize=1)
