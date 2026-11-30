@@ -75,12 +75,13 @@ class PlatformRegistry:
         Raises:
             KeyError: If the platform name is not registered.
         """
+        from app.core.automation.gate import require_boards
+
+        require_boards()  # kill switch: no board instance (search, scrape or apply) when off
         platform_class = self._platforms.get(name)
         if platform_class is None:
             registered = ", ".join(self._platforms.keys()) or "(none)"
-            raise KeyError(
-                f"Platform '{name}' not registered. Available: {registered}"
-            )
+            raise KeyError(f"Platform '{name}' not registered. Available: {registered}")
         return platform_class(**kwargs)
 
 

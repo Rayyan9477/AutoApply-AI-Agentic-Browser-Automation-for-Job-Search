@@ -14,6 +14,8 @@ from app.core.automation.agent import BrowserAgent
 from app.core.automation.platforms.base import (
     JobListing,
     JobPlatform,
+    build_filter_text,
+    build_search_url,
     coerce_agent_dict,
     coerce_agent_list,
 )
@@ -24,6 +26,8 @@ from app.core.exceptions import (
 )
 
 logger = structlog.get_logger(__name__)
+
+BOARD_DOMAINS = ["linkedin.com", "*.linkedin.com"]
 
 # LinkedIn-specific URLs
 LINKEDIN_JOBS_URL = "https://www.linkedin.com/jobs/search/"
@@ -42,7 +46,7 @@ class LinkedInPlatform(JobPlatform):
         """Return the platform identifier."""
         return "linkedin"
 
-    async def login(self, credentials: dict[str, str]) -> bool:
+    async def login(self, credentials: dict[str, str], user_id: str | None = None) -> bool:
         """Login to LinkedIn using browser-use Agent.
 
         Session persistence is handled by the encrypted CredentialStore via
@@ -77,6 +81,8 @@ class LinkedInPlatform(JobPlatform):
                 "x_username": credentials["email"],
                 "x_password": credentials["password"],
             },
+            user_id=user_id,
+            allowed_domains=BOARD_DOMAINS,
         )
         try:
             await agent.run()
@@ -109,9 +115,7 @@ class LinkedInPlatform(JobPlatform):
         Raises:
             SearchError: If the search fails.
         """
-        search_url = f"{LINKEDIN_JOBS_URL}?keywords={query}"
-        if location:
-            search_url += f"&location={location}"
+        search_url = build_search_url(LINKEDIN_JOBS_URL, keywords=query, location=location)
 
         filter_instructions = self._build_filter_instructions(filters)
 
@@ -125,7 +129,7 @@ class LinkedInPlatform(JobPlatform):
             "id, title, company, location, url, remote."
         )
 
-        agent = BrowserAgent(task=task, user_id=user_id)
+        agent = BrowserAgent(task=task, user_id=user_id, allowed_domains=BOARD_DOMAINS)
         try:
             result = await agent.run()
             listings = self._parse_search_results(result, query)
@@ -141,7 +145,7 @@ class LinkedInPlatform(JobPlatform):
         finally:
             await agent.close()
 
-    async def scrape_details(self, job_url: str) -> JobListing | None:
+    async def scrape_details(self, job_url: str, user_id: str | None = None) -> JobListing | None:
         """Scrape full job details from a LinkedIn job page.
 
         Args:
@@ -159,7 +163,7 @@ class LinkedInPlatform(JobPlatform):
             "location, description, skills, salary_min, salary_max, "
             "job_type, remote."
         )
-        agent = BrowserAgent(task=task)
+        agent = BrowserAgent(task=task, user_id=user_id, allowed_domains=BOARD_DOMAINS)
         try:
             result = await agent.run()
             return self._parse_job_details(result, job_url)
@@ -178,6 +182,7 @@ class LinkedInPlatform(JobPlatform):
         job: JobListing,
         resume_path: str,
         cover_letter_path: str | None = None,
+        user_id: str | None = None,
     ) -> bool:
         """Apply to a LinkedIn job using Easy Apply.
 
@@ -206,7 +211,7 @@ class LinkedInPlatform(JobPlatform):
             "Confirm the submission was successful."
         )
 
-        agent = BrowserAgent(task=task)
+        agent = BrowserAgent(task=task, user_id=user_id, allowed_domains=BOARD_DOMAINS)
         try:
             await agent.run()
             logger.info(
@@ -236,19 +241,14 @@ class LinkedInPlatform(JobPlatform):
         Returns:
             Instruction string to append to the search task.
         """
-        if not filters:
-            return ""
-
-        parts: list[str] = []
-        if "date_posted" in filters:
-            parts.append(f"Filter by date posted: {filters['date_posted']}. ")
-        if "experience_level" in filters:
-            parts.append(f"Filter by experience level: {filters['experience_level']}. ")
-        if filters.get("remote"):
-            parts.append("Filter for remote positions only. ")
-        if "job_type" in filters:
-            parts.append(f"Filter by job type: {filters['job_type']}. ")
-        return "".join(parts)
+        return build_filter_text(
+            filters,
+            {
+                "date_posted": "Filter by date posted",
+                "experience_level": "Filter by experience level",
+                "job_type": "Filter by job type",
+            },
+        )
 
     def _parse_search_results(
         self,

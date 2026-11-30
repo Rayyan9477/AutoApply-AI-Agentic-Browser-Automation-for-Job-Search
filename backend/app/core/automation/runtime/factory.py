@@ -36,6 +36,9 @@ def build_browser_profile(
         allowed_domains=allowed_domains,
         headless=settings.headless if headless is None else headless,
         keep_alive=False,
+        # Refuse literal-IP navigation (cloud metadata 169.254.169.254, RFC1918, loopback).
+        # Internal DNS names are stopped by allowed_domains, which boards must always set.
+        block_ip_addresses=True,
     )
 
 

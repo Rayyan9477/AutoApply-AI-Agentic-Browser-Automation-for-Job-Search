@@ -10,11 +10,57 @@ import json
 import re
 from abc import ABC, abstractmethod
 from typing import Any
+from urllib.parse import quote, urlencode
 
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
 logger = structlog.get_logger(__name__)
+
+
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_FILTER_VALUE_RE = re.compile(r"^[A-Za-z0-9 _\-+.,<>=$]{1,40}$")
+MAX_QUERY_CHARS = 200
+
+
+def sanitize_user_text(text: str) -> str:
+    """Strip control characters/newlines and cap length (prompt-injection hygiene)."""
+    return _CONTROL_RE.sub(" ", str(text)).strip()[:MAX_QUERY_CHARS]
+
+
+def build_search_url(base: str, **params: str) -> str:
+    """Build ``base?k=v`` with every value sanitised and percent-encoded.
+
+    Empty values are dropped. User text only ever travels inside this URL, never as free
+    text in the agent's task.
+    """
+    clean = {k: sanitize_user_text(v) for k, v in params.items() if v}
+    clean = {k: v for k, v in clean.items() if v}
+    if not clean:
+        return base
+    return f"{base}?{urlencode(clean, quote_via=quote)}"
+
+
+def safe_filter_value(value: Any) -> str | None:
+    """A filter value if it is short and made of harmless characters, else ``None``."""
+    if isinstance(value, bool) or value is None:
+        return None
+    text = str(value).strip()
+    return text if _FILTER_VALUE_RE.match(text) else None
+
+
+def build_filter_text(filters: dict[str, Any] | None, labels: dict[str, str]) -> str:
+    """Render allowlisted filters (key -> label) as task text; drop unknown keys/values."""
+    if not filters:
+        return ""
+    parts: list[str] = []
+    for key, label in labels.items():
+        value = safe_filter_value(filters.get(key))
+        if value is not None:
+            parts.append(f"{label}: {value}. ")
+    if filters.get("remote") is True:
+        parts.append("Filter for remote positions only. ")
+    return "".join(parts)
 
 
 _FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*\n?(.*?)\n?```$", re.DOTALL)
@@ -118,7 +164,7 @@ class JobPlatform(ABC):
         ...
 
     @abstractmethod
-    async def login(self, credentials: dict[str, str]) -> bool:
+    async def login(self, credentials: dict[str, str], user_id: str | None = None) -> bool:
         """Authenticate with the platform.
 
         Args:
@@ -152,7 +198,7 @@ class JobPlatform(ABC):
         ...
 
     @abstractmethod
-    async def scrape_details(self, job_url: str) -> JobListing | None:
+    async def scrape_details(self, job_url: str, user_id: str | None = None) -> JobListing | None:
         """Scrape full details for a single job listing.
 
         Args:
@@ -169,6 +215,7 @@ class JobPlatform(ABC):
         job: JobListing,
         resume_path: str,
         cover_letter_path: str | None = None,
+        user_id: str | None = None,
     ) -> bool:
         """Submit a job application through the platform.
 

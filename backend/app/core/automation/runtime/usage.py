@@ -15,17 +15,12 @@ import litellm
 import structlog
 
 from app.core.llm.client import LLMResponse
-from app.core.llm.usage_tracker import persist_usage_for_user
+from app.core.llm.pricing import local_price_tokens
+from app.core.llm.usage_tracker import llm_usage_persist_failures_total, persist_usage_for_user
 from app.models.enums import LLMPurpose
 from app.observability.metrics import llm_cost_usd, llm_tokens_total
 
 logger = structlog.get_logger(__name__)
-
-# USD per million tokens (input, output), used only when litellm has no price for the model.
-# Source: public Anthropic list prices for the Claude Sonnet family (3 / 15 USD per MTok).
-_FALLBACK_USD_PER_MTOK: dict[str, tuple[float, float]] = {
-    "claude-sonnet": (3.0, 15.0),
-}
 
 
 @dataclass(frozen=True)
@@ -68,7 +63,7 @@ def summarize_agent_usage(agent: Any) -> list[AgentModelUsage]:
 
 
 def price_tokens(model: str, prompt: int, completion: int, *, bedrock: bool) -> float:
-    """USD cost: litellm first, then the local fallback table, then 0.0 with a warning."""
+    """USD cost: litellm first, then the shared local price table (never 0.0 for real tokens)."""
     name = f"bedrock/{model}" if bedrock else model
     error = "litellm returned 0.0 for a non-zero token count"
     try:
@@ -80,11 +75,9 @@ def price_tokens(model: str, prompt: int, completion: int, *, bedrock: bool) -> 
             return total
     except Exception as exc:
         error = str(exc)
-    for family, (in_rate, out_rate) in _FALLBACK_USD_PER_MTOK.items():
-        if family in model:
-            return (prompt * in_rate + completion * out_rate) / 1_000_000
-    logger.warning("agent_cost_unavailable", model=name, error=error)
-    return 0.0
+    # Shared local table; unknown models get the conservative catch-all rate, never 0.0.
+    logger.warning("agent_cost_litellm_unavailable", model=name, error=error)
+    return local_price_tokens(model, prompt, completion)
 
 
 async def record_agent_usage(
@@ -115,7 +108,9 @@ async def record_agent_usage(
                 total_tokens=usage.prompt_tokens + usage.completion_tokens,
                 cost_usd=round(cost, 6),
             )
-            await persist_usage_for_user(user_id, response, purpose, trace_id)
+            if not await persist_usage_for_user(user_id, response, purpose, trace_id):
+                # persist_usage_for_user already logged/counted (kind="llm"); count the agent run.
+                llm_usage_persist_failures_total.labels(kind="agent").inc()
             llm_tokens_total.labels(provider=provider, model=usage.model, direction="prompt").inc(
                 usage.prompt_tokens
             )
@@ -125,5 +120,6 @@ async def record_agent_usage(
             if cost > 0:
                 llm_cost_usd.labels(provider=provider, model=usage.model).inc(cost)
     except Exception as exc:
-        logger.warning("agent_usage_record_failed", user_id=user_id, error=str(exc))
+        llm_usage_persist_failures_total.labels(kind="agent").inc()
+        logger.error("agent_usage_persist_failed", user_id=user_id, error=str(exc))
     return total

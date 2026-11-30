@@ -138,6 +138,8 @@ async def run_apply(
     # Where the form lives (from the URL host), not where the job was discovered.
     target = resolve_apply_target(job)
     platform = target.platform
+    if target.requires_session and not get_settings().features.board_search:
+        raise ApplyPrerequisiteError("Job-board applications are disabled")
     resume = await db.get(Resume, app.resume_id) if app.resume_id else None
     if resume is None:
         raise ApplyPrerequisiteError("Application has no resume attached")

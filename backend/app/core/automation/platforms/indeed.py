@@ -12,6 +12,8 @@ from app.core.automation.agent import BrowserAgent
 from app.core.automation.platforms.base import (
     JobListing,
     JobPlatform,
+    build_filter_text,
+    build_search_url,
     coerce_agent_dict,
     coerce_agent_list,
 )
@@ -22,6 +24,8 @@ from app.core.exceptions import (
 )
 
 logger = structlog.get_logger(__name__)
+
+BOARD_DOMAINS = ["indeed.com", "*.indeed.com"]
 
 # Indeed-specific URLs
 INDEED_JOBS_URL = "https://www.indeed.com/jobs"
@@ -40,7 +44,7 @@ class IndeedPlatform(JobPlatform):
         """Return the platform identifier."""
         return "indeed"
 
-    async def login(self, credentials: dict[str, str]) -> bool:
+    async def login(self, credentials: dict[str, str], user_id: str | None = None) -> bool:
         """Login to Indeed using browser-use Agent.
 
         Session persistence is handled by the encrypted CredentialStore via
@@ -75,6 +79,8 @@ class IndeedPlatform(JobPlatform):
                 "x_username": credentials["email"],
                 "x_password": credentials["password"],
             },
+            user_id=user_id,
+            allowed_domains=BOARD_DOMAINS,
         )
         try:
             await agent.run()
@@ -107,9 +113,7 @@ class IndeedPlatform(JobPlatform):
         Raises:
             SearchError: If the search fails.
         """
-        search_url = f"{INDEED_JOBS_URL}?q={query}"
-        if location:
-            search_url += f"&l={location}"
+        search_url = build_search_url(INDEED_JOBS_URL, q=query, l=location)
 
         filter_instructions = self._build_filter_instructions(filters)
 
@@ -123,7 +127,7 @@ class IndeedPlatform(JobPlatform):
             "with keys: id, title, company, location, url, salary, remote."
         )
 
-        agent = BrowserAgent(task=task, user_id=user_id)
+        agent = BrowserAgent(task=task, user_id=user_id, allowed_domains=BOARD_DOMAINS)
         try:
             result = await agent.run()
             listings = self._parse_search_results(result, query)
@@ -139,7 +143,7 @@ class IndeedPlatform(JobPlatform):
         finally:
             await agent.close()
 
-    async def scrape_details(self, job_url: str) -> JobListing | None:
+    async def scrape_details(self, job_url: str, user_id: str | None = None) -> JobListing | None:
         """Scrape full job details from an Indeed job page.
 
         Args:
@@ -157,7 +161,7 @@ class IndeedPlatform(JobPlatform):
             "id, title, company, location, description, skills, "
             "salary_min, salary_max, job_type, remote."
         )
-        agent = BrowserAgent(task=task)
+        agent = BrowserAgent(task=task, user_id=user_id, allowed_domains=BOARD_DOMAINS)
         try:
             result = await agent.run()
             return self._parse_job_details(result, job_url)
@@ -176,6 +180,7 @@ class IndeedPlatform(JobPlatform):
         job: JobListing,
         resume_path: str,
         cover_letter_path: str | None = None,
+        user_id: str | None = None,
     ) -> bool:
         """Apply to an Indeed job posting.
 
@@ -204,7 +209,7 @@ class IndeedPlatform(JobPlatform):
             "Confirm the submission was successful."
         )
 
-        agent = BrowserAgent(task=task)
+        agent = BrowserAgent(task=task, user_id=user_id, allowed_domains=BOARD_DOMAINS)
         try:
             await agent.run()
             logger.info(
@@ -234,21 +239,15 @@ class IndeedPlatform(JobPlatform):
         Returns:
             Instruction string to append to the search task.
         """
-        if not filters:
-            return ""
-
-        parts: list[str] = []
-        if "date_posted" in filters:
-            parts.append(f"Filter by date posted: {filters['date_posted']}. ")
-        if "salary" in filters:
-            parts.append(f"Filter by salary: {filters['salary']}. ")
-        if "job_type" in filters:
-            parts.append(f"Filter by job type: {filters['job_type']}. ")
-        if "experience_level" in filters:
-            parts.append(f"Filter by experience level: {filters['experience_level']}. ")
-        if filters.get("remote"):
-            parts.append("Filter for remote positions only. ")
-        return "".join(parts)
+        return build_filter_text(
+            filters,
+            {
+                "date_posted": "Filter by date posted",
+                "salary": "Filter by salary",
+                "job_type": "Filter by job type",
+                "experience_level": "Filter by experience level",
+            },
+        )
 
     def _parse_search_results(
         self,

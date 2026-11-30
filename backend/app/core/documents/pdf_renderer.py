@@ -8,6 +8,7 @@ async event loop is never blocked.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,33 @@ import structlog
 from app.core.exceptions import GenerationError, TemplateError
 
 logger = structlog.get_logger(__name__)
+
+
+def make_safe_url_fetcher(allowed_roots: tuple[Path, ...]) -> Callable[..., dict[str, Any]]:
+    """WeasyPrint url_fetcher allowing only ``data:`` URIs and files under ``allowed_roots``.
+
+    Everything else (http, https, ftp, other file paths) raises ``ValueError`` so user-controlled
+    HTML cannot make the server fetch internal endpoints (e.g. the Fargate task-role credentials).
+    """
+    roots = tuple(r.resolve() for r in allowed_roots)
+
+    def fetcher(url: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        from urllib.parse import unquote, urlparse
+        from urllib.request import url2pathname
+
+        from weasyprint import default_url_fetcher  # type: ignore[import-untyped]
+
+        parsed = urlparse(url)
+        scheme = parsed.scheme.lower()
+        if scheme == "data":
+            return default_url_fetcher(url, *args, **kwargs)  # type: ignore[no-any-return]
+        if scheme == "file" and parsed.netloc in ("", "localhost"):
+            path = Path(url2pathname(unquote(parsed.path))).resolve()
+            if any(path == r or r in path.parents for r in roots):
+                return default_url_fetcher(url, *args, **kwargs)  # type: ignore[no-any-return]
+        raise ValueError(f"Blocked url fetch: scheme '{scheme}' not allowed")
+
+    return fetcher
 
 
 class PDFRenderer:
@@ -94,7 +122,7 @@ class PDFRenderer:
     ) -> Path:
         """Synchronous rendering pipeline: Jinja2 -> HTML -> WeasyPrint -> PDF."""
         from jinja2 import Environment, FileSystemLoader, select_autoescape
-        from weasyprint import CSS, HTML  # type: ignore[import-untyped]
+        from weasyprint import CSS, HTML
 
         template_dir = self._templates_dir / "resume" / template_name
         if not template_dir.exists():
@@ -128,9 +156,11 @@ class PDFRenderer:
 
         try:
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            HTML(string=html_content).write_pdf(
-                str(output_path), stylesheets=stylesheets,
-            )
+            HTML(
+                string=html_content,
+                base_url=str(template_dir),
+                url_fetcher=make_safe_url_fetcher((self._templates_dir,)),
+            ).write_pdf(str(output_path), stylesheets=stylesheets)
         except Exception as exc:
             raise GenerationError(
                 f"PDF rendering failed for template '{template_name}': {exc}",
@@ -159,9 +189,10 @@ class PDFRenderer:
 
         try:
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            HTML(string=html_content).write_pdf(
-                str(output_path), stylesheets=stylesheets,
-            )
+            HTML(
+                string=html_content,
+                url_fetcher=make_safe_url_fetcher((self._templates_dir,)),
+            ).write_pdf(str(output_path), stylesheets=stylesheets)
         except Exception as exc:
             raise GenerationError(
                 f"PDF rendering from HTML string failed: {exc}",
