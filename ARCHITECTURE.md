@@ -1,6 +1,6 @@
 # AutoApply AI — System Architecture v2.0 (Enterprise MVP)
 
-AutoApply AI is a full-stack, multi-tenant agentic platform that automates the job search lifecycle: aggregated multi-platform discovery, ATS compatibility scoring, automated LLM tailoring of resumes and cover letters, browser-based job submission via `browser-use` and Playwright, and a continuous self-evolving evaluation harness.
+AutoApply AI is a full-stack, multi-tenant platform for the job search lifecycle: Exa-based discovery, ATS compatibility scoring, LLM tailoring of resumes and cover letters, an application pipeline with a manual apply flow, and a continuous self-evolving evaluation harness. Browser-based submission via `browser-use` and Playwright is built but **off in v1** (`BROWSER__LIVE_APPLY=false`); board search and platform-session import are also disabled server-side (`FEATURES__BOARD_SEARCH`, `FEATURES__SESSION_IMPORT`). The v1 product is an invite-only (`REGISTRATION_MODE=invite`) AI job-search copilot, deployed on AWS (section 9).
 
 ---
 
@@ -29,7 +29,7 @@ AutoApply AI is a full-stack, multi-tenant agentic platform that automates the j
    - [6.4 Resume Tailoring & Optimization Flow](#64-resume-tailoring--optimization-flow)
 7. [API Surface & Endpoint Contracts](#7-api-surface--endpoint-contracts)
 8. [Data Models & Schemas](#8-data-models--schemas)
-9. [Infrastructure & Deployment](#9-infrastructure--deployment)
+9. [Infrastructure & Deployment](#9-infrastructure--deployment) (AWS topology, public-launch flows)
 10. [Observability & Monitoring](#10-observability--monitoring)
 11. [Enterprise MVP Roadmap & Operational Guide](#11-enterprise-mvp-roadmap--operational-guide)
 
@@ -117,8 +117,10 @@ AutoApply-AI-Agentic-Browser-Automation-for-Job-Search/
 │   │   │   ├── deps.py                 # Dependency injection: get_tenant_db, get_current_user
 │   │   │   ├── v1/
 │   │   │   │   ├── router.py           # v1 route aggregator with security guards
-│   │   │   │   ├── auth.py             # Register, login, refresh, password reset, account purge
-│   │   │   │   ├── jobs.py             # Search, list, detail, match analysis, deletion
+│   │   │   │   ├── auth.py             # Register, login, refresh, verify-email, resend-verification, password reset, account delete
+│   │   │   │   ├── account.py          # GDPR data export (streamed zip)
+│   │   │   │   ├── meta.py             # /meta/features (feature flags, captcha site key, terms version)
+│   │   │   │   ├── jobs.py             # Search, manual add, list, detail, match analysis, deletion
 │   │   │   │   ├── applications.py     # CRUD, batch create, bulk-approve, cover letter, intervention
 │   │   │   │   ├── resumes.py          # Upload, generate, score, optimize, download, profile extract
 │   │   │   │   ├── analytics.py        # Dashboard stats, funnel, ATS distribution, spend, timeline
@@ -135,6 +137,9 @@ AutoApply-AI-Agentic-Browser-Automation-for-Job-Search/
 │   │   │   ├── security.py             # Argon2id password hashing, PyJWT, token generation
 │   │   │   ├── ratelimit.py            # Redis/memory sliding window rate limiters
 │   │   │   ├── db_resilience.py        # Error mapping and retry decorators
+│   │   │   ├── captcha.py              # Cloudflare Turnstile server-side verification
+│   │   │   ├── doc_extract.py          # Hostile-input-safe PDF/DOCX text extraction (child-process entry)
+│   │   │   ├── middleware/             # Request body limit, trusted client-IP/proto headers
 │   │   │   ├── ats/                    # Multi-factor ATS scoring engine
 │   │   │   │   ├── scorer.py           # Composite weighted scoring (Skills, Exp, Edu, Kw)
 │   │   │   │   ├── keyword_analyzer.py # TF-IDF + phrase matcher + semantic similarity
@@ -143,7 +148,8 @@ AutoApply-AI-Agentic-Browser-Automation-for-Job-Search/
 │   │   │   │   ├── optimizer.py        # Gap identification & prompt construction
 │   │   │   │   └── nlp.py              # Process-cached spaCy en_core_web_sm pipeline
 │   │   │   ├── documents/              # Document generation & parsing
-│   │   │   │   ├── parser.py           # pypdf and python-docx text & contact extraction
+│   │   │   │   ├── parser.py           # Text & contact extraction facade over the sandbox
+│   │   │   │   ├── sandbox.py          # Process-isolated parsing: timeout, kill, concurrency cap
 │   │   │   │   ├── generator.py        # Orchestrates LLM tailoring + parallel PDF/DOCX render
 │   │   │   │   ├── pdf_renderer.py     # HTML + CSS to PDF via WeasyPrint
 │   │   │   │   └── docx_renderer.py    # Word document generator via python-docx
@@ -181,17 +187,26 @@ AutoApply-AI-Agentic-Browser-Automation-for-Job-Search/
 │   │   │   ├── cover_letter.py         # Cover letter generation and persistence
 │   │   │   ├── analytics.py            # Funnel, ATS distribution, timeline, usage stats
 │   │   │   ├── platform_session.py     # Browser session import, verification, cleanup
-│   │   │   ├── password_reset.py       # Enumeration-safe reset workflow
-│   │   │   ├── mailer.py               # Pluggable email delivery (log / SMTP)
+│   │   │   ├── password_reset.py       # Enumeration-safe reset workflow (token in URL fragment)
+│   │   │   ├── email_verification.py   # Single-use verification tokens
+│   │   │   ├── login_lockout.py        # Redis per-email failure counter and lock
+│   │   │   ├── invites.py              # Invite-code creation and atomic redemption
+│   │   │   ├── job_manual.py           # Manual (pasted) job creation
+│   │   │   ├── data_export.py          # GDPR export zip builder
+│   │   │   ├── retention.py            # Retention purge (trajectories, screenshots, tokens)
+│   │   │   ├── exa_quota.py            # Per-user daily Exa search quota
+│   │   │   ├── reaper.py               # Stuck-application reaper
+│   │   │   ├── mailer.py               # Pluggable email delivery (log / SMTP / SES)
 │   │   │   └── account.py              # GDPR soft-delete and hard purge routines
-│   │   ├── models/                     # SQLAlchemy 2.0 ORM models (13 tables)
+│   │   ├── models/                     # SQLAlchemy 2.0 ORM models (19 tables)
 │   │   ├── schemas/                    # Pydantic v2 validation contracts
 │   │   ├── db/                         # Database engine, tenant hooks, Redis & Arq pools
 │   │   ├── workers/                    # Arq background worker tasks & cron schedules
 │   │   └── observability/              # Structlog logging, Prometheus metrics, Sentry
-│   ├── tests/                          # 660+ unit and integration test suite
+│   ├── tests/                          # 1901 passed / 7 skipped on SQLite (1908 passed on PostgreSQL 16)
 │   ├── alembic.ini                     # Migration configuration
 │   └── pyproject.toml                  # Backend dependencies and tool configurations
+├── infra/                              # AWS CDK app (TypeScript): lib/ stacks, test/ (jest), scripts/ (manual deploy)
 ├── frontend/
 │   ├── src/
 │   │   ├── App.tsx                     # Route definitions with auth guards
@@ -204,7 +219,7 @@ AutoApply-AI-Agentic-Browser-Automation-for-Job-Search/
 │   │   │   ├── applications/           # RunTimeline, InterventionModal
 │   │   │   ├── resumes/                # ResumeCard, ResumePreviewPanel
 │   │   │   └── ui/                     # Toaster, OfflineBanner, CommandPalette, Icon
-│   │   ├── pages/                      # 14 route-level pages
+│   │   ├── pages/                      # 17 route-level pages
 │   │   ├── hooks/                      # Custom React hooks (server state & WebSockets)
 │   │   ├── services/                   # Axios client with single-flight refresh
 │   │   ├── store/                      # Zustand state stores (useAuthStore, useAppStore)
@@ -213,7 +228,8 @@ AutoApply-AI-Agentic-Browser-Automation-for-Job-Search/
 ├── templates/                          # Resume & Cover letter HTML/CSS templates
 │   ├── resume/                         # modern, classic, creative, executive, minimal
 │   └── cover_letter/                   # standard, technical, creative
-├── deploy/                             # Production runbook, bootstrap script, credentials checklist
+├── docker/                             # Dockerfile (single image for api/worker/migrate/dbbootstrap), entrypoint
+├── deploy/                             # bootstrap.sh (legacy portable-VPS helper)
 └── docs/                               # Operational breadcrumbs, bug logs, design prompts
 ```
 
@@ -253,7 +269,7 @@ To ensure strict enterprise-grade data boundaries and eliminate Insecure Direct 
 - **Async Concurrency:** Async-first runtime on Python 3.11+ using `asyncio`. Heavy CPU work (spaCy tokenization, WeasyPrint PDF compilation, pypdf/DOCX parsing) is explicitly offloaded from the main event loop to thread executors via `asyncio.to_thread()`. Background tasks run in dedicated Arq worker processes.
 - **Naive-UTC Storage Convention:**
   - All database `DateTime` columns use the custom `UTCDateTime` TypeDecorator (`app.models.base.py`).
-  - Datetimes are stored as **naive UTC** in both SQLite and PostgreSQL. Any timezone-aware datetime passed into queries is normalised on bind (`.astimezone(UTC).replace(tzinfo=None)`), guaranteeing cross-dialect consistency.
+  - Datetimes are stored as **naive UTC** in both SQLite and PostgreSQL. Any timezone-aware datetime passed into queries is normalised on bind (`.astimezone(UTC).replace(tzinfo=None)`), guaranteeing cross-dialect consistency. API schemas serialize these values with the `UTCDatetime` type (`schemas/types.py`), which emits an explicit `Z` suffix so browsers parse them as UTC rather than local time.
   - PostgreSQL connections configure asyncpg with `connect_args={"server_settings": {"timezone": "UTC"}}`, ensuring engine/server defaults (`func.now()`) evaluate in UTC.
 - **Hermetic PostgreSQL Test Recipe:**
   - The suite supports opt-in verification on live PostgreSQL using `AUTOAPPLY_TEST_DATABASE_URL` (safety guarded: host must be `localhost`/`127.0.0.1` and database name must contain `test`).
@@ -278,7 +294,7 @@ The frontend intentionally does not rely on third-party UI libraries (such as Ma
 - **Single-Flight Refresh Guard (`services/api.ts`):** Transparently intercepts `401 Unauthorized` responses on authenticated requests, deduplicates concurrent refresh calls into a single promise, updates the auth store, and replays failed requests.
 
 ### 4.3 Real-Time Event System (WebSocket)
-- **Handshake:** Authenticated via a short-lived ticket obtained from `GET /api/v1/auth/ws-ticket`, passing `?ticket=...` on connection.
+- **Handshake:** Authenticated via a short-lived ticket obtained from `GET /api/v1/auth/ws-ticket`, passing `?ticket=...` on connection. Tickets are single use: the endpoint claims the ticket's `jti` in Redis (`SET wsjti:{jti} NX`, TTL `AUTH__WS_TICKET_EXPIRE_SECONDS`); a replay is refused. If Redis is unavailable the guard rejects in production and fails open elsewhere.
 - **Cross-Process Pub/Sub Bridge:**
   1. Background Arq workers publish events to Redis channels: `ws:user:{user_id}`.
   2. The API server's WebSocket subscriber receives the event and sends it to the specific client's WebSocket connection.
@@ -421,15 +437,22 @@ All routes are mounted under `/api/v1` except for `/health`, `/metrics`, and `/w
 
 | Method | Path | Auth Guard | Description |
 |---|---|---|---|
-| `POST` | `/api/v1/auth/register` | Rate-limited | Create a new user account |
-| `POST` | `/api/v1/auth/login` | Rate-limited | OAuth2 password login, returns access token + sets refresh cookie |
+| `POST` | `/api/v1/auth/register` | Rate-limited | Create an account per `REGISTRATION_MODE` (invite code, terms + 18+ attestation, CAPTCHA when enabled); with verification on returns `201 {email_verification_required: true}` and no tokens |
+| `POST` | `/api/v1/auth/login` | Rate-limited | OAuth2 password login, returns access token + sets refresh cookie. `403 EMAIL_NOT_VERIFIED`, `429 ACCOUNT_TEMPORARILY_LOCKED` |
+| `POST` | `/api/v1/auth/verify-email` | Rate-limited | Redeem a single-use verification token (does not sign in); `400 VERIFICATION_TOKEN_INVALID` |
+| `POST` | `/api/v1/auth/resend-verification` | Rate-limited | Always `202 {sent: true}` (no enumeration); CAPTCHA when enabled |
 | `POST` | `/api/v1/auth/refresh` | Public (Cookie) | Rotates refresh token and issues new access token |
 | `POST` | `/api/v1/auth/logout` | Public (Cookie) | Revokes refresh token family and clears cookie |
 | `POST` | `/api/v1/auth/forgot-password`| Rate-limited | Sends password reset email (enumeration-safe) |
 | `POST` | `/api/v1/auth/reset-password` | Rate-limited | Redeems single-use token, resets password, revokes sessions |
 | `GET`  | `/api/v1/auth/me` | Bearer Token | Returns current authenticated user |
-| `GET`  | `/api/v1/auth/ws-ticket` | Bearer Token | Generates short-lived single-use WebSocket ticket |
+| `PATCH` | `/api/v1/auth/me` | Bearer Token | Update the display name |
+| `POST` | `/api/v1/auth/change-password` | Bearer + Rate | Verify the current password (respects lockout), store the new hash, revoke every refresh token, void outstanding reset links, stamp the session epoch, then issue a fresh session |
+| `GET`  | `/api/v1/auth/ws-ticket` | Bearer Token | Generates short-lived single-use WebSocket ticket (its `jti` is claimed atomically in Redis on connect) |
 | `DELETE`| `/api/v1/auth/account` | Bearer Token | Soft-deletes user account (30-day grace period, then permanent worker purge; typed-email confirm in UI, no restore path) |
+| `POST` | `/api/v1/jobs/manual` | Bearer + Rate | Add a job by pasting its posting (`platform='manual'`; the URL is never fetched) |
+| `GET`  | `/api/v1/account/export` | Bearer + Rate (3/h) | Stream the GDPR export zip (`data.json` + stored files) |
+| `GET`  | `/api/v1/meta/features` | Public | Feature flags, `captcha_site_key`, `email_verification_required`, terms version |
 | `POST` | `/api/v1/jobs/search` | Bearer + Rate | Cross-platform and semantic job search (Exa synchronous, boards enqueued) |
 | `GET`  | `/api/v1/jobs/search/{search_id}` | Bearer Token | Poll status and board progress of background search |
 | `GET`  | `/api/v1/jobs` | Bearer Token | Paginated job listings for tenant (wired to UI Pager) |
@@ -446,6 +469,7 @@ All routes are mounted under `/api/v1` except for `/health`, `/metrics`, and `/w
 | `GET`  | `/api/v1/applications/{id}/cover-letter/download` | Bearer Token | Download tailored cover letter (PDF/DOCX) |
 | `POST` | `/api/v1/applications/{id}/intervention`| Bearer Token| Resolve pending CAPTCHA/2FA prompt |
 | `PUT`  | `/api/v1/applications/{id}/status` | Bearer Token | Update application status and notes |
+| `PATCH` | `/api/v1/applications/{id}/notes` | Bearer Token | Set or clear the user's own notes (`user_notes`); never changes status or the system note |
 | `POST` | `/api/v1/resumes/upload` | Bearer Token | Upload PDF/DOCX resume (max 10MB) |
 | `GET`  | `/api/v1/resumes` | Bearer Token | List all base and tailored resumes |
 | `POST` | `/api/v1/resumes/generate` | Bearer + Rate | Generate tailored resume using LLM |
@@ -467,14 +491,14 @@ All routes are mounted under `/api/v1` except for `/health`, `/metrics`, and `/w
 | `DELETE`| `/api/v1/platform-sessions/{platform}`| Bearer Token| Remove stored session and cookies |
 | `GET`  | `/api/v1/admin/system-issues` | Superuser | List harness-detected system issues |
 | `WS`   | `/ws?ticket=...` | Ticket Guard | Real-time event and progress stream |
-| `GET`  | `/health` | Public | Readiness probe (checks DB and reports Redis status) |
+| `GET`  | `/livez`, `/readyz`, `/health` | Public | Liveness / readiness (DB and Redis) probes; `/readyz` backs the ALB target-group check |
 | `GET`  | `/metrics` | Public/Bearer | Prometheus metrics (token-protected in production) |
 
 ---
 
 ## 8. Data Models & Schemas
 
-The database schema comprises 13 SQLAlchemy 2.0 models:
+The database schema comprises 19 SQLAlchemy 2.0 models (tables):
 
 ```mermaid
 erDiagram
@@ -515,21 +539,81 @@ erDiagram
 12. **`RunTrajectory` (`run_trajectories`):** Execution step logs, screenshots, tokens, duration, and list of `skills_used`.
 13. **`DomainSkill` (`domain_skills`):** Per-user site navigation and automation heuristics (inherits `TenantMixin` with `user_id` and unique `uq_domain_skill_user_version`).
 14. **`RunVerdict`, `RunDiagnosis`, `SkillFeedback`, `SystemIssue`:** Harness evaluation verdicts, failure classifications, skill feedback, and system issues.
+15. **`InviteCode` (`invite_codes`):** SHA-256 hashed invite codes with use limits, expiry and optional email binding (migration `0010`).
+16. **`EmailVerificationToken` (`email_verification_tokens`):** hashed, single-use, expiring verification tokens; `users.email_verified_at` is backfilled for existing users (migration `0011`).
 
-*Database Migrations:* Managed via Alembic with a single linear head at revision `0009` (`llm_purpose_browser_agent`), chaining from `0008` (`domain_skills_per_user`) and `0007` (`simulated_status`). All timestamps use `UTCDateTime` (naive UTC).
+*Database Migrations:* Managed via Alembic with a single linear head at revision `0012` (`application_user_notes`: `applications.user_notes`, user-authored notes separate from system notes), chaining from `0011` (`email_verification`), `0010` (`beta_gating`), `0009` (`llm_purpose_browser_agent`), `0008` (`domain_skills_per_user`) and `0007` (`simulated_status`). All timestamps use `UTCDateTime` (naive UTC).
 
 ---
 
 ## 9. Infrastructure & Deployment
 
-### Production Topology
-AutoApply AI deploys as an efficient, low-cost Docker Compose stack:
-- **API Container:** FastAPI served via Uvicorn.
-- **Worker Container:** Arq background worker running `app.workers.tasks.WorkerSettings`.
-- **Redis Container:** Redis 7 Alpine managing queue tasks, pub/sub event broadcasting, and rate-limiting counters.
-- **Managed Postgres:** Neon PostgreSQL (18+) with SSL enabled.
-- **Object Storage:** Cloudflare R2 (S3-compatible, zero egress fees) or mounted local storage volume.
-- **Reverse Proxy:** Caddy providing automated Let's Encrypt TLS certificates.
+### 9.1 AWS Topology (v1 deployment)
+
+The CDK app in `infra/` deploys four stacks in dependency order (`AutoApply-Prod-Base`, `-Data`, `-App`, `-Edge`) to `us-east-1`. Deploys are manual, driven by `infra/scripts/` (`preflight.sh`, `deploy.sh`, `rollback.sh`, `upload-spa.sh`, `create-invites.sh`); there is no CI/CD. Runbook: [docs/DEPLOY_AWS.md](docs/DEPLOY_AWS.md); every environment variable: [docs/ENV_REFERENCE.md](docs/ENV_REFERENCE.md).
+
+```
+Browser
+  |  HTTPS
+  v
+CloudFront (+ WAF, CSP/HSTS response headers)
+  |-- default behavior ---------> S3 SPA bucket (OAC); extensionless paths rewritten to /index.html
+  |-- /api/*, /ws, /livez, /readyz, /health
+  |        (no cache; client-IP and proto headers set by CloudFront Functions)
+  v  VPC origin
+Internal ALB (only CloudFront can reach it; target check /readyz)
+  v
+ECS Fargate (no NAT; public subnets, no inbound except from the ALB)
+  |-- api service    : FastAPI/uvicorn (REST + WebSocket)
+  |-- worker service : Arq worker (apply, board search, crons)
+  '-- one-off tasks  : migrate (alembic), dbbootstrap (app DB role)
+        |                    |                         |
+        v                    v                         v
+  RDS PostgreSQL 16   ElastiCache Valkey        S3 files bucket (SSE-KMS)
+  (single AZ,         (TLS + AUTH: queue,       + Bedrock (task role) + SES
+   verify-full TLS)    pub/sub, rate limits,
+                       lockout counters)
+```
+
+- **Request path:** CloudFront terminates TLS and serves the SPA from S3. `/api`, `/ws` and the probe paths go through a CloudFront VPC origin to an internal ALB that fronts the `api` service. The app trusts the client-IP and proto headers only from VPC-CIDR peers (`PROXY__MODE=cloudfront`), which is how per-IP rate limits see the real client.
+- **One image, four commands:** `docker/Dockerfile` with entrypoint commands `api`, `worker`, `migrate`, `dbbootstrap`. The CPU architecture (ARM64 default) comes only from `infra/cdk.json`.
+- **Data stores:** RDS PostgreSQL 16 (app role `autoapply_app`; the `migrate`/`dbbootstrap` tasks use the RDS-managed master secret), ElastiCache Valkey for Arq, pub/sub, rate limiting and lockout, and an S3 bucket for files with strict per-tenant key prefixes.
+- **Secrets and keys:** Secrets Manager holds app secrets (`autoapply/prod/app`, `db-app`, `redis-auth`, `exa`, `captcha`, `fernet`), injected by ECS at task start. KMS customer-managed keys encrypt RDS, Valkey, S3, logs and secrets, and `SECRETS__PROVIDER=kms` wraps per-user data keys with the data CMK (`core/secrets/kms.py`).
+- **LLM and email:** Bedrock is called with the task role (no static keys); the fallback chain is pinned to Gemma because Mantle is denied by IAM. Mail goes through SES (`EMAIL__PROVIDER=ses`) with a configuration set for bounces and complaints.
+- **Edge security:** WAF with per-IP rate rules, and the managed rule groups in **count mode** for the first week; CSP allows Turnstile (`challenges.cloudflare.com`) and nothing third-party for fonts (self-hosted). CloudTrail, an AWS Budget, anomaly detection and EventBridge security alerts live in the Base stack.
+- **Boot gate:** with `ENVIRONMENT=production` the API and worker refuse to start if `Settings.production_problems()` or the secrets-provider check fails (placeholder hosts, real email provider missing, TLS to DB/Redis, spend ceiling, CAPTCHA pairing, parser isolation, lockout on).
+- **Cost:** roughly $90-95 per month; no NAT gateway.
+
+### 9.2 Legacy portable topology
+
+Before the AWS target the project documented a low-cost Docker Compose stack (API and worker containers, Redis, Neon PostgreSQL, Cloudflare R2 and Caddy; `docker-compose.prod.yml`, `deploy/bootstrap.sh`). The code still supports it (`STORAGE__PROVIDER=s3` with an R2 endpoint, `SECRETS__PROVIDER=local`), but the AWS stack is the maintained deployment.
+
+### 9.3 Public-Launch Flows
+
+**Email verification** (`AUTH__REQUIRE_EMAIL_VERIFICATION`, true in AWS). Register returns `201 {email_verification_required: true, email}` and issues no tokens or cookie. A single-use token (stored hashed, 48 h TTL by default) is mailed as `{frontend_base_url}/verify-email#token=...`; the fragment keeps it out of server logs and referrers. `POST /auth/verify-email` redeems it atomically (`400 VERIFICATION_TOKEN_INVALID` for unknown, used or expired) and does not log the user in. Login before verification returns `403 EMAIL_NOT_VERIFIED`. `POST /auth/resend-verification` always answers `202` so it cannot enumerate accounts. Existing users were backfilled as verified by migration `0011`. Password-reset links use the same fragment scheme.
+
+**CAPTCHA** (Cloudflare Turnstile, `CAPTCHA__*`). When a secret is configured, `captcha_token` is required on register, forgot-password and resend-verification; a missing or invalid token gives `400 CAPTCHA_FAILED`. `core/captcha.py` verifies against `siteverify` with a 5 s timeout and fails closed in production on an outage (`CAPTCHA_UNAVAILABLE`) and open elsewhere. `GET /meta/features` exposes the public `captcha_site_key`, and the SPA loads the widget lazily from `challenges.cloudflare.com`.
+
+**Login lockout** (`LOCKOUT__*`: 8 failures in 900 s locks for 900 s). `services/login_lockout.py` counts failures in Redis under a hash of the normalized email whether or not the account exists. While locked, login returns `429 ACCOUNT_TEMPORARILY_LOCKED` even with the right password; a successful login clears the counter. If Redis is unreachable it fails open outside production and closed in production.
+
+**Invite-only registration.** `REGISTRATION_MODE` is `open | invite | closed` (production defaults to `invite`; `open` needs `REGISTRATION_ALLOW_OPEN_IN_PROD=true`). Invite codes are stored as SHA-256 hashes and redeemed atomically (a single winner under concurrency). Registration also records terms acceptance, version and an 18+ attestation.
+
+**GDPR export.** `GET /account/export` (3 per hour per user) builds the zip into a spooled temp file inside the tenant scope (`data.json` with profile, settings, résumés with text, jobs, applications with notes and history, LLM usage and platform-session metadata without cookie values, plus the stored résumé and cover-letter files) and then streams it after the DB session is released. A test fails if a new model is neither exported nor listed in `EXPORT_EXCLUDED`, and secrets and tokens are never exported.
+
+**Retention cron.** `purge_retention` (Arq, daily 04:10 UTC) deletes run trajectories with their verdicts and diagnoses (90 days), screenshot files under the user prefix (30 days) and used or expired reset, verification and refresh tokens (7 / 7 / 30 days). LLM usage is kept for budgets. `purge_deleted_accounts` (03:30) hard-purges accounts past the 30-day deletion grace period. The `reap_stuck_applications` cron runs at minutes 5, 25 and 45.
+
+**Error hygiene.** Domain errors that map to 5xx and are not in the curated code map return a generic message with their `code`; the original text is logged server-side only (`main.py`).
+
+**Registration and résumé input.** Registration validates email syntax (`422` for malformed input). With email verification on, an existing address gets the same `201 {email_verification_required: true}` as a new one, and the owner receives an "account exists" email instead, so the endpoint is not an account-existence oracle. Résumé `template_id` is validated against `RESUME_TEMPLATES` in the request schema.
+
+**Account self-service.** `PATCH /auth/me` edits the display name. `POST /auth/change-password` (`services/account_profile.py`) checks the lockout, verifies the current password (failures count toward lockout), rejects an unchanged password, takes a per-user row lock, then writes the new hash, marks unused reset tokens used, revokes all refresh tokens and stamps `session_epoch` so older access tokens are refused; the handler then issues a fresh session for the calling device.
+
+**Résumé parser sandbox.** `core/documents/sandbox.py` runs `core/doc_extract.py` in a `spawn`-ed child process (Windows-compatible) with a 20 s timeout, kill on overrun, DOCX zip-bomb checks (uncompressed size and member count before parsing), a 40-page PDF cap, a 200,000-character text cap, a POSIX address-space cap (`PARSER__MAX_CHILD_MEMORY_BYTES`) and a concurrency semaphore (1 on the `api` task, 2 on the worker). Every failure maps to `422 RESUME_PARSE_FAILED` with a user-safe message. `PARSER__ISOLATION=inline` exists for tests only and is rejected in production.
+
+**Manual jobs.** `POST /jobs/manual` stores a pasted posting with `platform='manual'`. The optional URL must be http/https and is never fetched server-side (no SSRF). Dispatch and the apply runtime treat manual jobs as manual-only, so they can never reach live apply; the user opens the posting, applies by hand and marks the application applied.
+
+**Spend and abuse controls (v1 posture).** Per-user ($2) and platform ($50, fail-closed) monthly LLM budgets, a per-user daily Exa quota, request body limits (256 KiB general, 10 MiB upload), per-IP rate limits, and the `FEATURES__*` kill switches for board search and session import.
+
 
 ---
 
@@ -540,7 +624,7 @@ AutoApply AI deploys as an efficient, low-cost Docker Compose stack:
    - In production, protected by constant-time bearer token authorization (`METRICS_TOKEN`).
    - Tracks application volume, browser action durations, queue backlogs, LLM latency histograms, token counters, and USD spend.
 3. **Error Monitoring:** Sentry integrated into both FastAPI web handlers and background Arq tasks (activated via `SENTRY_DSN`).
-4. **Readiness Probe (`/health`):** Verifies live database connectivity via active query (`SELECT 1`, returns HTTP 503 if down) and reports Redis reachability.
+4. **Probes:** `/livez` is a process check; `/readyz` (and the legacy `/health`) verify database connectivity (`SELECT 1`, HTTP 503 if down) and Redis reachability. In AWS, `/readyz` is the ALB target-group health check, and CloudWatch alarms cover unhealthy targets, task counts, RDS, Valkey, CloudFront 5xx, the worker heartbeat (the `monitor_system_health` cron logs every 15 minutes) and the AWS Budget.
 
 ---
 
@@ -554,10 +638,14 @@ AutoApply AI deploys as an efficient, low-cost Docker Compose stack:
 - ApplyMode dispatching (`autonomous`, `review`, `batch`) and bulk review operations.
 - Real-time WebSocket event streaming and CAPTCHA/2FA intervention handling.
 - Self-evolving harness with independent LLM judge, failure diagnosis, and PII-gated skill distillation.
-- Automated GDPR account purge and audit logging.
+- Automated GDPR account purge, self-serve data export, and a daily retention cron.
+- Invite-only registration, email verification, Turnstile CAPTCHA and per-email login lockout (section 9.3).
+- Process-isolated resume parsing and manual job entry.
+- AWS deployment via CDK (section 9.1).
 
 ### Roadmap to Enterprise Release
 1. **Live Browser Spike Execution:** Validate real Chromium headful runs using `scripts/spike_apply.py` on an Xvfb-enabled worker host.
 2. **Platform Capture UX:** Build a frontend assisted-login flow allowing users to import browser `storage_state` files directly or capture sessions in an embedded browser.
 3. **Platform Posture & Rate Pacing:** Configure per-platform delays, human-like typing jitter, and residential proxy rotation before flipping `BROWSER__LIVE_APPLY=true`.
-4. **Production Email Verification:** Activate SMTP email verification on user registration.
+4. **Owner-side launch items:** domain, SES production access, Exa key, legal text and the deploy go-ahead (see `MASTER_AUDIT_AND_COMPILATION_REPORT.md`, audit closure table).
+5. **Deferred:** billing (Stripe), live auto-apply and board search.

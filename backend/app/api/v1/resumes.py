@@ -14,6 +14,7 @@ from app.core.exceptions import RecordNotFoundError
 from app.core.ratelimit import rate_limit
 from app.core.storage import StorageService, get_storage
 from app.schemas.resume import (
+    ResumeDetailResponse,
     ResumeGenerateRequest,
     ResumeListResponse,
     ResumeOptimizeRequest,
@@ -29,7 +30,7 @@ logger = structlog.get_logger(__name__)
 router = APIRouter()
 
 # Per-client rate cap on the costly LLM/CPU-backed endpoints (BYO-key cost + DoS guard).
-_COSTLY = Depends(rate_limit(30, 60))
+_COSTLY = Depends(rate_limit(30, 60, per_user=True))
 
 ALLOWED_EXTENSIONS = {".pdf", ".docx"}
 ALLOWED_MIME_TYPES = {
@@ -42,7 +43,7 @@ ALLOWED_MIME_TYPES = {
     "/upload",
     response_model=ResumeUploadResponse,
     status_code=201,
-    dependencies=[Depends(rate_limit(10, 60))],
+    dependencies=[Depends(rate_limit(10, 60, per_user=True))],
     summary="Upload a resume file",
 )
 async def upload_resume(
@@ -88,16 +89,16 @@ async def list_resumes(
 
 @router.get(
     "/{resume_id}",
-    response_model=ResumeResponse,
+    response_model=ResumeDetailResponse,
     summary="Get resume details",
 )
 async def get_resume(
     resume_id: str,
     db: AsyncSession = Depends(get_tenant_db),
-) -> ResumeResponse:
-    """Get metadata and details for a single resume."""
+) -> ResumeDetailResponse:
+    """Get metadata, details and extracted text for a single resume."""
     resume = await resume_service.get_resume(db, resume_id)
-    return ResumeResponse.model_validate(resume)
+    return ResumeDetailResponse.model_validate(resume)
 
 
 @router.delete(

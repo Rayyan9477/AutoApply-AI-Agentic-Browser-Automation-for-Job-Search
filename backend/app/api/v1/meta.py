@@ -22,4 +22,6 @@ async def get_features(response: Response) -> FeaturesResponse:
         support_email=s.support_email,
         terms_version=s.legal.terms_version,
         max_upload_mb=s.limits.max_upload_bytes // (1024 * 1024),
+        captcha_site_key=s.captcha.site_key,
+        email_verification_required=s.auth.require_email_verification,
     )
