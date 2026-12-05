@@ -137,7 +137,8 @@ ignore = [
 known-first-party = ["app"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["ANN", "SIM117", "E501"]  # relaxed rules for test files
+"tests/*" = ["ANN", "SIM117", "E501"]
+"tests/conftest.py" = ["E402"]  # env must be pinned before app imports  # relaxed rules for test files
 
 [tool.mypy]
 python_version = "3.11"

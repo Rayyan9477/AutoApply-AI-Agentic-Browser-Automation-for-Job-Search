@@ -16,10 +16,13 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from app.api.deps import NotAuthenticatedError
 from app.api.v1.router import v1_router
 from app.api.websocket.endpoint import router as ws_router
+from app.config.connections import build_redis_url
 from app.config.constants import API_V1_PREFIX, APP_TITLE, APP_VERSION
+from app.config.production import ensure_secrets_provider, validate_production_settings
 from app.config.settings import Environment, get_settings
 from app.core.exceptions import AutoApplyError, RecordNotFoundError
 from app.core.middleware.body_limit import BodySizeLimitMiddleware
+from app.core.middleware.client_ip import ClientIPMiddleware
 from app.db import tenant as _tenant_filter  # noqa: F401  # registers do_orm_execute
 from app.db.arq import close_arq_pool, init_arq_pool
 from app.db.redis import close_redis_pool, init_redis_pool
@@ -35,6 +38,15 @@ logger = structlog.get_logger(__name__)
 settings = get_settings()
 
 PROBE_TIMEOUT_SECONDS = 2.0
+
+
+def _friendly_msg(msg: object) -> object:
+    """Drop pydantic's "Value error, " prefix so validator copy reads as written."""
+    if isinstance(msg, str) and msg.startswith("Value error, "):
+        return msg[len("Value error, ") :]
+    return msg
+
+
 PLATFORM_SESSIONS_BODY_BYTES = 300 * 1024
 
 
@@ -47,36 +59,13 @@ def metrics_authorized(cfg: object, authorization: str | None) -> bool:
     return bool(token) and hmac.compare_digest(authorization or "", f"Bearer {token}")
 
 
-def validate_production_settings(cfg: object) -> None:
-    """Fail-closed at startup if production is misconfigured with insecure defaults.
-
-    Mirrors the secrets-factory guard so a forgotten/placeholder secret can't silently ship
-    (a default JWT key = trivial token forgery; a '*' credentialed CORS = any-origin access).
-    """
-    if cfg.environment != Environment.PRODUCTION:  # type: ignore[attr-defined]
-        return
-    problems: list[str] = []
-    secret = cfg.auth.secret_key.get_secret_value()  # type: ignore[attr-defined]
-    if secret in ("", "dev-insecure-change-me") or len(secret) < 16:
-        problems.append("AUTH__SECRET_KEY must be a strong, non-default secret")
-    if "*" in cfg.cors_origins:  # type: ignore[attr-defined]
-        problems.append("CORS_ORIGINS must not contain '*' with credentialed CORS")
-    storage = cfg.storage  # type: ignore[attr-defined]
-    if storage.provider == "local" and storage.url_signing_secret.get_secret_value() == (
-        "dev-insecure-change-me"
-    ):
-        problems.append("STORAGE__URL_SIGNING_SECRET must be set for local storage")
-    problems.extend(cfg.production_problems())  # type: ignore[attr-defined]
-    if problems:
-        raise RuntimeError("Invalid production configuration: " + "; ".join(problems))
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application startup and shutdown lifecycle."""
     # Startup
     configure_logging(settings.log_level, settings.environment.value)
     validate_production_settings(settings)  # fail fast on insecure prod config
+    ensure_secrets_provider(settings)  # a malformed secrets key must fail boot, not 500 later
     logger.info(
         "app_starting",
         version=APP_VERSION,
@@ -87,7 +76,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await assert_schema_at_head(engine)
     logger.info("database_ready")
 
-    await init_redis_pool(settings.redis_url)
+    await init_redis_pool(build_redis_url(settings))
     await init_arq_pool()
 
     yield
@@ -98,6 +87,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await engine.dispose()
     logger.info("app_stopped")
 
+
+# Returned instead of the raw message for uncurated 5xx domain errors (the message is logged).
+_GENERIC_5XX_DETAIL = "Something went wrong on our side. Please try again in a moment."
 
 # Stable API error codes -> HTTP status (checked before the suffix rules in the handler).
 _CODE_STATUS: dict[str, int] = {
@@ -111,11 +103,21 @@ _CODE_STATUS: dict[str, int] = {
     "REGISTRATION_CLOSED": 403,
     "LIVE_APPLY_DISABLED": 409,
     "RESUME_LIMIT": 409,
+    "COVER_LETTER_PRECONDITION": 409,
+    "MANUAL_JOB_LIMIT": 409,
     "UNSUPPORTED_FILE": 415,
     "PAYLOAD_TOO_LARGE": 413,
     "RESUME_PARSE_FAILED": 422,
     "TERMS_NOT_ACCEPTED": 422,
     "VALIDATION_ERROR": 422,
+    "EMAIL_NOT_VERIFIED": 403,
+    "ACCOUNT_TEMPORARILY_LOCKED": 429,
+    "CAPTCHA_FAILED": 400,
+    "CAPTCHA_UNAVAILABLE": 503,
+    "VERIFICATION_TOKEN_INVALID": 400,
+    "LOCKOUT_UNAVAILABLE": 503,
+    "CURRENT_PASSWORD_INVALID": 400,
+    "PASSWORD_UNCHANGED": 400,
 }
 
 
@@ -134,6 +136,7 @@ def create_app() -> FastAPI:
         title=APP_TITLE,
         version=APP_VERSION,
         lifespan=lifespan,
+        redirect_slashes=False,  # slash redirects would leak the internal scheme/host
         docs_url="/docs" if settings.environment != Environment.PRODUCTION else None,
         redoc_url="/redoc" if settings.environment != Environment.PRODUCTION else None,
         openapi_url="/openapi.json" if settings.environment != Environment.PRODUCTION else None,
@@ -204,9 +207,13 @@ def create_app() -> FastAPI:
             path=request.url.path,
         )
 
+        # Uncurated server-side failures (5xx, e.g. LLM_* / generation errors) can carry provider or
+        # internal text: log it, never echo it. Curated codes in _CODE_STATUS keep their user copy.
+        curated = exc.code in _CODE_STATUS
+        detail = exc.message if status_code < 500 or curated else _GENERIC_5XX_DETAIL
         return JSONResponse(
             status_code=status_code,
-            content={"detail": exc.message, "code": exc.code},
+            content={"detail": detail, "code": exc.code},
         )
 
     @app.exception_handler(NotAuthenticatedError)
@@ -226,7 +233,11 @@ def create_app() -> FastAPI:
     ) -> JSONResponse:
         """422 with FastAPI's detail array plus code; raw input/ctx are never echoed."""
         detail = [
-            {"type": e.get("type"), "loc": list(e.get("loc", ())), "msg": e.get("msg")}
+            {
+                "type": e.get("type"),
+                "loc": list(e.get("loc", ())),
+                "msg": _friendly_msg(e.get("msg")),
+            }
             for e in exc.errors()
         ]
         return JSONResponse(status_code=422, content={"detail": detail, "code": "VALIDATION_ERROR"})
@@ -244,6 +255,14 @@ def create_app() -> FastAPI:
             f"{API_V1_PREFIX}/platform-sessions/": PLATFORM_SESSIONS_BODY_BYTES,
         },
     )
+
+    # Trusted-proxy client IP: registered after the body limit, so it sits OUTSIDE it.
+    # Order (outermost first): ClientIP -> BodySizeLimit -> security headers/CORS -> routes
+    # (rate limiting is a route dependency, so it sees the resolved client IP).
+    # ClientIP only rewrites scope client/scheme and never reads the body, so the body
+    # limit still rejects oversize bodies before any parsing. Do NOT run uvicorn with
+    # --proxy-headers / --forwarded-allow-ips='*'.
+    app.add_middleware(ClientIPMiddleware, proxy=settings.proxy)
 
     # Routes
     app.include_router(v1_router, prefix=API_V1_PREFIX)

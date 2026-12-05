@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from arq.connections import ArqRedis
@@ -18,8 +19,10 @@ from starlette.background import BackgroundTask
 from app.api.deps import CurrentUser, get_redis, get_tenant_db
 from app.config.constants import DEFAULT_PAGE_SIZE
 from app.core.automation.intervention import resolve_intervention
+from app.core.doc_extract import MAX_TEXT_CHARS
+from app.core.documents.sandbox import extract_isolated
 from app.core.exceptions import RecordNotFoundError
-from app.core.ratelimit import rate_limit
+from app.core.ratelimit import rate_limit, rate_limit_user
 from app.core.storage import StorageService, get_storage
 from app.db.arq import get_arq_pool
 from app.schemas.application import (
@@ -28,9 +31,11 @@ from app.schemas.application import (
     ApplicationCreate,
     ApplicationIntervention,
     ApplicationListResponse,
+    ApplicationNotesUpdate,
     ApplicationResponse,
     ApplicationStatusUpdate,
     CoverLetterResponse,
+    CoverLetterTextResponse,
 )
 from app.services import application as app_service
 from app.services import cover_letter as cover_letter_service
@@ -40,7 +45,7 @@ logger = structlog.get_logger(__name__)
 router = APIRouter()
 
 # Apply dispatch + cover-letter generation trigger LLM/browser work — cap per-client rate.
-_COSTLY = Depends(rate_limit(30, 60))
+_COSTLY = Depends(rate_limit(30, 60, per_user=True))
 
 
 def _live_apply_disabled(exc: dispatch.LiveApplyDisabledError) -> JSONResponse:
@@ -53,7 +58,14 @@ def _live_apply_disabled(exc: dispatch.LiveApplyDisabledError) -> JSONResponse:
     status_code=201,
     dependencies=[_COSTLY],
     summary="Create an application",
-    responses={200: {"description": "An active application already existed; returned unchanged"}},
+    responses={
+        200: {
+            "description": (
+                "An active application already existed; returned. A missing résumé is "
+                "attached only while it is still pre-submit"
+            )
+        }
+    },
 )
 async def create_application(
     data: ApplicationCreate,
@@ -65,14 +77,17 @@ async def create_application(
     """Create a single job application and dispatch it according to apply_mode.
 
     Returns ``201`` for a new application. If the job already has an active application,
-    that row is returned as-is with ``200``: it is not re-dispatched and its status is
-    not reset (a double click must not restart an in-flight or finished apply).
+    that row is returned with ``200``: it is not re-dispatched and its status is
+    not reset (a double click must not restart an in-flight or finished apply). The only
+    change is that a NULL ``resume_id`` is filled in while the row is still pre-submit
+    (pending_review, queued, approved); a set or post-submit row is left untouched.
     """
     app, created = await app_service.create_application(db, data, user.id)
     if created:
         await dispatch.dispatch_for_mode(db, pool, app)
     else:
         response.status_code = 200
+    await db.refresh(app, ["job"])  # dispatch refreshes the row; hydrate title/company/url
     return app_service.application_to_response(app)
 
 
@@ -229,6 +244,42 @@ async def download_cover_letter(
     )
 
 
+@router.get(
+    "/{app_id}/cover-letter/text",
+    response_model=CoverLetterTextResponse,
+    summary="Extracted text of the stored cover letter",
+    # Each call spawns a sandboxed parser process that shares the (size-1) parse semaphore
+    # with resume uploads, so it must be throttled per user.
+    dependencies=[Depends(rate_limit_user(20, 60))],
+)
+async def get_cover_letter_text(
+    app_id: str,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_tenant_db),
+) -> CoverLetterTextResponse:
+    """Return the stored cover letter as plain text (safe extraction, size-capped)."""
+    app = await app_service.get_application(db, app_id)
+    key = app.cover_letter_path
+    if not key:
+        raise RecordNotFoundError("Cover letter", app_id)
+    suffix = Path(key).suffix.lower()
+    if suffix not in (".pdf", ".docx"):
+        raise RecordNotFoundError("Cover letter", app_id)
+    try:
+        tmp_path = await StorageService(get_storage(), user.id).materialize_to_temp(
+            key, suffix=suffix
+        )
+    except (FileNotFoundError, PermissionError) as exc:
+        raise RecordNotFoundError("Cover letter", app_id) from exc
+    try:
+        text = await extract_isolated(tmp_path, suffix)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+    fmt: Literal["pdf", "docx"] = "pdf" if suffix == ".pdf" else "docx"
+    return CoverLetterTextResponse(text=text[:MAX_TEXT_CHARS], format=fmt)
+
+
 @router.post(
     "/{app_id}/intervention",
     response_model=dict,
@@ -261,6 +312,21 @@ async def update_status(
 ) -> ApplicationResponse:
     """Update an application's status and optional notes (manual state machine)."""
     app = await app_service.update_status(db, app_id, update)
+    return app_service.application_to_response(app)
+
+
+@router.patch(
+    "/{app_id}/notes",
+    response_model=ApplicationResponse,
+    summary="Set the user's notes on an application",
+)
+async def update_notes(
+    app_id: str,
+    update: ApplicationNotesUpdate,
+    db: AsyncSession = Depends(get_tenant_db),
+) -> ApplicationResponse:
+    """Set or clear the user's own notes; never changes status or the system note."""
+    app = await app_service.update_user_notes(db, app_id, update)
     return app_service.application_to_response(app)
 
 

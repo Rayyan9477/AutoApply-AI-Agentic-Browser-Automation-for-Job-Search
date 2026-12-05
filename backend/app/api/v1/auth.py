@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 import structlog
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func, select, update
@@ -13,6 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser, get_db
 from app.config.settings import Environment, RegistrationMode, get_settings
+from app.core.captcha import verify_captcha
+from app.core.exceptions import AutoApplyError
 from app.core.ratelimit import rate_limit
 from app.core.security import (
     create_access_token,
@@ -27,16 +29,26 @@ from app.models.refresh_token import RefreshToken
 from app.models.user import User
 from app.schemas.auth import (
     AcceptTermsRequest,
+    ChangePasswordRequest,
     ForgotPasswordRequest,
     MessageResponse,
     RegisterRequest,
+    RegisterVerificationResponse,
+    ResendVerificationRequest,
+    ResendVerificationResponse,
     ResetPasswordRequest,
     TokenResponse,
+    UpdateProfileRequest,
     UserResponse,
+    VerifyEmailRequest,
+    VerifyEmailResponse,
     WSTicketResponse,
 )
 from app.services import account as account_service
+from app.services import account_profile as profile_service
+from app.services import email_verification as verification_service
 from app.services import invites as invite_service
+from app.services import login_lockout, mailer
 from app.services import password_reset as password_reset_service
 
 logger = structlog.get_logger(__name__)
@@ -45,6 +57,15 @@ router = APIRouter()
 _REFRESH_COOKIE = "refresh_token"
 _REFRESH_PATH = "/api/v1/auth"
 _AUTH_RATE = Depends(rate_limit(5, 60))  # 5 attempts / minute on auth endpoints
+
+
+def _client_ip(request: Request) -> str | None:
+    """Client IP as resolved by ``ClientIPMiddleware`` (trusted-proxy aware)."""
+    return request.client.host if request.client else None
+
+
+def _email_not_verified() -> AutoApplyError:
+    return AutoApplyError("Please verify your email address to sign in.", code="EMAIL_NOT_VERIFIED")
 
 
 def _set_refresh_cookie(response: Response, raw_refresh: str) -> None:
@@ -125,11 +146,18 @@ async def _issue_session(
     return create_access_token(user.id)
 
 
-@router.post("/register", response_model=UserResponse, status_code=201, dependencies=[_AUTH_RATE])
+@router.post(
+    "/register",
+    response_model=UserResponse | RegisterVerificationResponse,
+    status_code=201,
+    dependencies=[_AUTH_RATE],
+)
 async def register(
     data: RegisterRequest,
+    request: Request,
+    background: BackgroundTasks,
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> UserResponse | JSONResponse:
+) -> UserResponse | RegisterVerificationResponse | JSONResponse:
     """Create a new user account, subject to ``registration_mode`` (open | invite | closed)."""
     mode = get_settings().registration_mode
     if mode == RegistrationMode.CLOSED:
@@ -144,6 +172,8 @@ async def register(
     ):
         return _terms_refusal()
 
+    await verify_captcha(data.captcha_token, _client_ip(request))  # before any DB work
+
     email = invite_service.normalize_email(data.email)
     invite_id: str | None = None
     if mode == RegistrationMode.INVITE:
@@ -155,15 +185,28 @@ async def register(
         except invite_service.RegistrationRefusedError as exc:
             await db.rollback()
             return _refusal(exc.code, exc.message)
+    # Hash BEFORE the existence lookup so new and existing emails pay the same Argon2 cost.
+    hashed_password = hash_password(data.password)
     existing = (
         await db.execute(select(User.id).where(func.lower(User.email) == email.lower()).limit(1))
     ).first()
+    require_verification = verification_service.verification_required()
     if existing is not None:
-        await db.rollback()  # un-consumes the invite
+        if require_verification:
+            # Commit (invite stays consumed) exactly like a fresh signup, so the invite's state
+            # is not a second existence oracle.
+            await db.commit()
+            # No account-existence oracle: answer exactly like a fresh signup and tell the
+            # real owner by email. (Without verification the 201 would carry the new user, so
+            # that mode keeps the explicit 409.)
+            background.add_task(mailer.send_account_exists_email, email)
+            return RegisterVerificationResponse(email=email)
+        await db.rollback()
         return _registration_failed()
     user = User(
         email=email,
-        hashed_password=hash_password(data.password),
+        email_verified_at=None if require_verification else datetime.now(UTC),
+        hashed_password=hashed_password,
         full_name=data.full_name,
         terms_version=data.terms_version,
         terms_accepted_at=datetime.now(UTC),
@@ -177,9 +220,15 @@ async def register(
         # Two concurrent registrations for the same email both pass the check above; the loser's
         # unique-constraint violation becomes a clean 409 rather than an uncaught 500.
         await db.rollback()
+        if require_verification:
+            background.add_task(mailer.send_account_exists_email, email)
+            return RegisterVerificationResponse(email=email)
         return _registration_failed()
     await db.refresh(user)
     logger.info("user_registered", user_id=user.id)
+    if require_verification:
+        await verification_service.send_verification(db, user, background)
+        return RegisterVerificationResponse(email=user.email)
     return UserResponse.model_validate(user)
 
 
@@ -190,12 +239,23 @@ async def login(
     response: Response,
 ) -> TokenResponse | JSONResponse:
     """Authenticate (OAuth2 password flow) and return an access token."""
+    # Lockout first: a locked account is refused even with the correct password.
+    if await login_lockout.is_locked(form.username):
+        raise AutoApplyError(
+            "Too many failed sign-in attempts. Please try again later.",
+            code="ACCOUNT_TEMPORARILY_LOCKED",
+        )
     user = await password_reset_service.find_user_by_email(db, form.username)
     # Always run the (slow) Argon2 verification — against DUMMY_HASH when the email is
     # unknown — so the response time does not reveal whether an account exists.
     pw_ok = verify_password(form.password, user.hashed_password if user else None)
     if user is None or not pw_ok or not user.is_active or user.deleted_at is not None:
+        await login_lockout.record_failure(form.username)
         return _auth_failure(*_BAD_CREDENTIALS)
+
+    await login_lockout.clear_failures(form.username)
+    if verification_service.verification_required() and user.email_verified_at is None:
+        raise _email_not_verified()
 
     access = await _issue_session(db, user, response)
     logger.info("user_login", user_id=user.id)
@@ -205,6 +265,8 @@ async def login(
 @router.post("/forgot-password", response_model=MessageResponse, dependencies=[_AUTH_RATE])
 async def forgot_password(
     data: ForgotPasswordRequest,
+    request: Request,
+    background: BackgroundTasks,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> MessageResponse:
     """Email a password-reset link if the address maps to an active account.
@@ -212,12 +274,41 @@ async def forgot_password(
     Always returns the same body regardless of whether the email exists, so it can't be used
     to enumerate accounts.
     """
+    await verify_captcha(data.captcha_token, _client_ip(request))
     await password_reset_service.request_password_reset(
-        db, invite_service.normalize_email(data.email)
+        db, invite_service.normalize_email(data.email), background
     )
     return MessageResponse(
         message="If that email is registered, a password-reset link is on its way."
     )
+
+
+@router.post("/verify-email", response_model=VerifyEmailResponse, dependencies=[_AUTH_RATE])
+async def verify_email(
+    data: VerifyEmailRequest,
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> VerifyEmailResponse:
+    """Redeem a verification token (single-use). Does not sign the user in."""
+    await verification_service.verify_token(db, data.token)
+    return VerifyEmailResponse()
+
+
+@router.post(
+    "/resend-verification",
+    response_model=ResendVerificationResponse,
+    status_code=202,
+    dependencies=[_AUTH_RATE],
+)
+async def resend_verification(
+    data: ResendVerificationRequest,
+    request: Request,
+    background: BackgroundTasks,
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> ResendVerificationResponse:
+    """Always 202; a fresh link is sent only for an existing unverified account."""
+    await verify_captcha(data.captcha_token, _client_ip(request))
+    await verification_service.resend(db, invite_service.normalize_email(data.email), background)
+    return ResendVerificationResponse()
 
 
 @router.post("/reset-password", response_model=MessageResponse, dependencies=[_AUTH_RATE])
@@ -257,6 +348,10 @@ async def refresh(
     if expires < datetime.now(UTC):
         return _auth_failure(*_SESSION_EXPIRED)
 
+    # Serialize with a concurrent password change (row lock on PostgreSQL) so a revoke-all
+    # cannot miss the refresh row inserted below.
+    await db.execute(select(User.id).where(User.id == row.user_id).with_for_update())
+
     # Atomically claim the token (used False -> True). This single conditional UPDATE
     # closes the check-then-set TOCTOU race: only one of two concurrent refreshes presenting
     # the same token can succeed; a rowcount of 0 means it was already used/revoked (a replay
@@ -271,6 +366,11 @@ async def refresh(
         .values(used=True)
     )
     if claim.rowcount == 0:
+        if row.revoked and not row.used:
+            # Revoked on purpose (password change, logout, family revoke) before ever being
+            # presented: an ordinary ended session, not a replay of a spent token.
+            _clear_refresh_cookie(response)
+            return _auth_failure(*_SESSION_EXPIRED)
         await db.execute(
             update(RefreshToken).where(RefreshToken.family_id == row.family_id).values(revoked=True)
         )
@@ -281,6 +381,8 @@ async def refresh(
 
     user = await db.get(User, row.user_id)
     if user is None or not user.is_active or user.deleted_at is not None:
+        return _auth_failure(*_SESSION_EXPIRED)
+    if verification_service.verification_required() and user.email_verified_at is None:
         return _auth_failure(*_SESSION_EXPIRED)
 
     access = await _issue_session(db, user, response, family_id=row.family_id)
@@ -333,6 +435,30 @@ async def delete_account(
 async def me(user: CurrentUser) -> UserResponse:
     """Return the authenticated user."""
     return UserResponse.model_validate(user)
+
+
+@router.patch("/me", response_model=UserResponse)
+async def update_me(
+    data: UpdateProfileRequest,
+    user: CurrentUser,
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> UserResponse:
+    """Update the signed-in user's display name."""
+    updated = await profile_service.update_full_name(db, user, data.full_name)
+    return UserResponse.model_validate(updated)
+
+
+@router.post("/change-password", response_model=TokenResponse, dependencies=[_AUTH_RATE])
+async def change_password(
+    data: ChangePasswordRequest,
+    user: CurrentUser,
+    response: Response,
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> TokenResponse:
+    """Change the password, sign out every other device, keep this session alive."""
+    await profile_service.change_password(db, user, data.current_password, data.new_password)
+    access = await _issue_session(db, user, response)
+    return TokenResponse(access_token=access)
 
 
 @router.post(

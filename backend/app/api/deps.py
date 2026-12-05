@@ -16,6 +16,7 @@ from app.db.session import async_session_factory
 from app.db.session import get_db as _get_db
 from app.db.tenant import current_user_id
 from app.models.user import User
+from app.services import session_epoch
 
 logger = structlog.get_logger(__name__)
 
@@ -60,6 +61,8 @@ async def get_current_user(
     sub = payload.get("sub")
     if not isinstance(sub, str):
         raise _unauthenticated("invalid_subject")
+    if await session_epoch.is_token_stale(sub, payload.get("iat"), payload.get("iat_ms")):
+        raise _unauthenticated("credentials_changed")
     user = await db.get(User, sub)
     if user is None:
         raise _unauthenticated("unknown_user")

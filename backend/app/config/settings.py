@@ -1,7 +1,10 @@
 """Application settings loaded from environment variables."""
 
+import os
 from enum import StrEnum
 from functools import lru_cache
+from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -128,9 +131,65 @@ class AuthSettings(BaseSettings):
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 30
     ws_ticket_expire_seconds: int = 60
+    # Public launch: when True, login is refused until the email is verified.
+    require_email_verification: bool = False
+    verification_token_ttl_hours: int = Field(default=48, ge=1, le=168)
 
 
-_REAL_EMAIL_PROVIDERS = frozenset({"smtp"})  # extend when an SES mailer lands
+class CaptchaSettings(BaseSettings):
+    """CAPTCHA (Cloudflare Turnstile) verification for public signup/reset endpoints."""
+
+    model_config = SettingsConfigDict(env_prefix="CAPTCHA__")
+
+    site_key: str = ""
+    secret_key: SecretStr = SecretStr("")
+    required: bool = False
+    verify_url: str = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+    timeout_s: float = 5.0
+
+    @property
+    def enabled(self) -> bool:
+        """CAPTCHA is enforced only when a secret is configured."""
+        return bool(self.secret_key.get_secret_value())
+
+
+class LockoutSettings(BaseSettings):
+    """Per-account/IP login lockout after repeated failures."""
+
+    model_config = SettingsConfigDict(env_prefix="LOCKOUT__")
+
+    enabled: bool = True
+    max_failures: int = 8
+    window_s: int = 900
+    lock_s: int = 900
+
+
+class RetentionSettings(BaseSettings):
+    """Data-retention windows (days) for the purge job."""
+
+    model_config = SettingsConfigDict(env_prefix="RETENTION__")
+
+    trajectory_days: int = 90
+    screenshot_days: int = 30
+    verification_token_days: int = 7
+    refresh_token_days: int = 30
+
+
+class ParserSettings(BaseSettings):
+    """Resume parser sandbox limits."""
+
+    model_config = SettingsConfigDict(env_prefix="PARSER__")
+
+    isolation: Literal["process", "inline"] = "process"
+    timeout_s: float = 20
+    max_pages: int = 40
+    max_uncompressed_bytes: int = 52428800
+    max_zip_members: int = 2000
+    max_concurrency: int = 2
+    max_child_memory_bytes: int = 536870912
+
+
+_REAL_EMAIL_PROVIDERS = frozenset({"smtp", "ses"})
 
 
 class EmailSettings(BaseSettings):
@@ -141,7 +200,7 @@ class EmailSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="EMAIL__")
 
-    provider: str = "log"  # "log" (dev/CI) | "smtp"
+    provider: str = "log"  # "log" (dev/CI) | "smtp" | "ses"
     from_address: str = "no-reply@autoapply.ai"
     from_name: str = "AutoApply AI"
     # Frontend origin used to build the reset link the user clicks.
@@ -155,6 +214,10 @@ class EmailSettings(BaseSettings):
     smtp_password: SecretStr = SecretStr("")
     smtp_starttls: bool = True
 
+    # SES transport (used when provider == "ses"; credentials come from the task role).
+    ses_region: str = "us-east-1"
+    ses_configuration_set: str = ""
+
 
 class SecretsSettings(BaseSettings):
     """Envelope-encryption configuration for per-user secrets (BYO-key)."""
@@ -165,6 +228,11 @@ class SecretsSettings(BaseSettings):
     # Comma-separated Fernet keys; the first is the current KEK. If empty outside
     # production, an ephemeral dev key is generated at runtime.
     app_keys: str = ""
+    # AWS KMS envelope provider (provider == "kms").
+    kms_key_id: str = ""
+    kms_region: str = "us-east-1"
+    dek_cache_ttl_s: int = 300
+    dek_cache_max: int = 256
 
 
 class StorageSettings(BaseSettings):
@@ -183,6 +251,50 @@ class StorageSettings(BaseSettings):
     endpoint_url: str = ""  # e.g. https://<account>.r2.cloudflarestorage.com for Cloudflare R2
     access_key_id: SecretStr = SecretStr("")
     secret_access_key: SecretStr = SecretStr("")
+
+    # Server-side encryption on put_object ('' | 'aws:kms' | 'AES256').
+    kms_key_id: str = ""
+    sse: str = ""
+
+
+class DatabaseSettings(BaseSettings):
+    """Database connection from parts (``DB__*``); ``DATABASE_URL`` is used when host is unset."""
+
+    model_config = SettingsConfigDict(env_prefix="DB__")
+
+    host: str = ""
+    port: int = 5432
+    name: str = "autoapply"
+    username: str = ""
+    password: SecretStr = SecretStr("")
+    ssl_mode: Literal["disable", "require", "verify-full"] = "disable"
+    ssl_ca_file: str = ""  # e.g. /etc/ssl/rds/global-bundle.pem
+    pool_size: int = 5
+    max_overflow: int = 5
+    pool_recycle_s: int = 1800
+
+
+class RedisConnSettings(BaseSettings):
+    """Redis connection from parts (``REDIS__*``). When ``host`` is unset, ``REDIS_URL`` is used."""
+
+    model_config = SettingsConfigDict(env_prefix="REDIS__")
+
+    host: str = ""
+    port: int = 6379
+    db: int = 0
+    auth_token: SecretStr = SecretStr("")
+    tls: bool = False
+
+
+class ProxySettings(BaseSettings):
+    """Trusted reverse-proxy (CloudFront) header handling (``PROXY__*``)."""
+
+    model_config = SettingsConfigDict(env_prefix="PROXY__")
+
+    mode: Literal["none", "cloudfront"] = "none"
+    client_ip_header: str = "x-autoapply-client-ip"
+    proto_header: str = "x-forwarded-proto"
+    trusted_cidrs: list[str] = ["10.0.0.0/8"]
 
 
 class ExaSettings(BaseSettings):
@@ -255,6 +367,13 @@ class Settings(BaseSettings):
     features: FeaturesSettings = FeaturesSettings()
     limits: LimitsSettings = LimitsSettings()
     legal: LegalSettings = LegalSettings()
+    db: DatabaseSettings = DatabaseSettings()
+    redis: RedisConnSettings = RedisConnSettings()
+    proxy: ProxySettings = ProxySettings()
+    captcha: CaptchaSettings = CaptchaSettings()
+    lockout: LockoutSettings = LockoutSettings()
+    retention: RetentionSettings = RetentionSettings()
+    parser: ParserSettings = ParserSettings()
 
     # Sign-up gating: defaults to ``invite`` in production unless set explicitly.
     registration_mode: RegistrationMode = RegistrationMode.OPEN
@@ -292,7 +411,7 @@ class Settings(BaseSettings):
         # falls back to the log provider, which writes the reset link into the logs.
         if self.email.provider not in _REAL_EMAIL_PROVIDERS:
             problems.append(
-                "EMAIL__PROVIDER must be a real provider (exactly 'smtp') in production"
+                "EMAIL__PROVIDER must be a real provider ('smtp' or 'ses') in production"
             )
         if self.registration_mode == RegistrationMode.OPEN and not (
             self.registration_allow_open_in_prod
@@ -313,7 +432,59 @@ class Settings(BaseSettings):
             problems.append("METRICS_TOKEN must be set in production")
         if not self.email.frontend_base_url.strip().lower().startswith("https://"):
             problems.append("EMAIL__FRONTEND_BASE_URL must be an https:// URL in production")
+        if _is_placeholder_host(self.email.frontend_base_url):
+            problems.append(
+                "EMAIL__FRONTEND_BASE_URL has a placeholder '.invalid' host "
+                "(deploy Edge first and pass -c cloudfrontDomain=<DistributionDomain>)"
+            )
+        if any(_is_placeholder_host(o) for o in self.cors_origins):
+            problems.append(
+                "CORS_ORIGINS has a placeholder '.invalid' host "
+                "(deploy Edge first and pass -c cloudfrontDomain=<DistributionDomain>)"
+            )
+        for name, value in (
+            ("AUTH__SECRET_KEY", self.auth.secret_key.get_secret_value()),
+            ("EXA_API_KEY", self.exa_api_key.get_secret_value()),
+            ("METRICS_TOKEN", self.metrics_token.get_secret_value()),
+        ):
+            if value.strip().startswith("REPLACE_ME"):
+                problems.append(f"{name} is still the REPLACE_ME placeholder; set the real secret")
+        if self.db.host:
+            if self.db.ssl_mode != "verify-full":
+                problems.append("DB__SSL_MODE must be 'verify-full' when DB__HOST is set")
+            if not self.db.ssl_ca_file or not os.path.isfile(self.db.ssl_ca_file):
+                problems.append(
+                    "DB__SSL_CA_FILE must point to an existing file when DB__HOST is set"
+                )
+        if self.redis.host:
+            if not self.redis.tls:
+                problems.append("REDIS__TLS must be true when REDIS__HOST is set")
+            if not self.redis.auth_token.get_secret_value():
+                problems.append("REDIS__AUTH_TOKEN must be set when REDIS__HOST is set")
+        if self.proxy.mode == "cloudfront" and not self.proxy.trusted_cidrs:
+            problems.append("PROXY__TRUSTED_CIDRS must be non-empty when PROXY__MODE=cloudfront")
+        captcha_secret = self.captcha.secret_key.get_secret_value().strip()
+        if self.captcha.required and not captcha_secret:
+            problems.append("CAPTCHA__SECRET_KEY must be set when CAPTCHA__REQUIRED=true")
+        elif self.captcha.site_key.strip() and not captcha_secret:
+            problems.append("CAPTCHA__SECRET_KEY must be set when CAPTCHA__SITE_KEY is set")
+        elif captcha_secret and not self.captcha.site_key.strip():
+            problems.append("CAPTCHA__SITE_KEY must be set when CAPTCHA__SECRET_KEY is set")
+        if "REPLACE_ME" in captcha_secret or "REPLACE_ME" in self.captcha.site_key:
+            problems.append(
+                "CAPTCHA__SECRET_KEY is still the REPLACE_ME placeholder; set the real secret"
+            )
+        if self.parser.isolation != "process":
+            problems.append("PARSER__ISOLATION must be 'process' in production")
+        if not self.lockout.enabled:
+            problems.append("LOCKOUT__ENABLED must be true in production")
         return problems
+
+
+def _is_placeholder_host(url: str) -> bool:
+    """True when the URL's host is under the reserved '.invalid' TLD (CDK placeholder domain)."""
+    host = (urlsplit(url.strip()).hostname or "").lower()
+    return host == "invalid" or host.endswith(".invalid")
 
 
 @lru_cache(maxsize=1)
