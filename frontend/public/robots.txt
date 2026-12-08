@@ -1,0 +1,16 @@
+User-agent: *
+Allow: /
+Allow: /terms
+Allow: /privacy
+Allow: /login
+Allow: /register
+Disallow: /dashboard
+Disallow: /jobs
+Disallow: /applications
+Disallow: /resumes
+Disallow: /settings
+Disallow: /analytics
+Disallow: /admin
+Disallow: /onboarding
+Disallow: /reset-password
+Disallow: /verify-email
