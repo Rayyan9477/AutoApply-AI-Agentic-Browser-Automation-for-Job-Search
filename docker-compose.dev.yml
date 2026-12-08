@@ -19,3 +19,12 @@ services:
       - ./templates:/app/templates
     environment:
       - ENVIRONMENT=development
+
+  browser-worker:
+    command: arq app.workers.tasks.BrowserWorkerSettings
+    volumes:
+      - ./backend:/app
+      - ./data:/app/data
+      - ./templates:/app/templates
+    environment:
+      - ENVIRONMENT=development

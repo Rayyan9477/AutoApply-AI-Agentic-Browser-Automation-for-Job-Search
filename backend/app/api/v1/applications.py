@@ -3,28 +3,35 @@
 from __future__ import annotations
 
 import contextlib
+import hmac
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Literal
 
 import structlog
 from arq.connections import ArqRedis
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import FileResponse, JSONResponse
 from redis.asyncio import Redis
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 
 from app.api.deps import CurrentUser, get_redis, get_tenant_db
 from app.config.constants import DEFAULT_PAGE_SIZE
-from app.core.automation.intervention import resolve_intervention
+from app.core.automation import intervention as iv
 from app.core.doc_extract import MAX_TEXT_CHARS
 from app.core.documents.sandbox import extract_isolated
-from app.core.exceptions import RecordNotFoundError
+from app.core.exceptions import IntegrityError, RecordNotFoundError
 from app.core.ratelimit import rate_limit, rate_limit_user
 from app.core.storage import StorageService, get_storage
+from app.core.storage.keys import is_screenshot_key
+from app.core.storage.local import LocalFileStorage
 from app.db.arq import get_arq_pool
+from app.models.enums import ApplicationStatus
+from app.models.harness import RunTrajectory
 from app.schemas.application import (
     ApplicationBatchCreate,
     ApplicationBulkApprove,
@@ -36,6 +43,10 @@ from app.schemas.application import (
     ApplicationStatusUpdate,
     CoverLetterResponse,
     CoverLetterTextResponse,
+    InterventionAccepted,
+    InterventionRequestResponse,
+    RunEvidenceResponse,
+    failure_message,
 )
 from app.services import application as app_service
 from app.services import cover_letter as cover_letter_service
@@ -43,6 +54,11 @@ from app.services import dispatch
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
+# Public (no bearer): serves HMAC-signed local-storage screenshot URLs to <img> tags. Mounted by
+# ``api/v1/router.py`` WITHOUT the auth guard at ``/files``; S3 deployments use presigned URLs.
+files_router = APIRouter()
+SIGNED_URL_TTL_S = 900
+_IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 
 # Apply dispatch + cover-letter generation trigger LLM/browser work — cap per-client rate.
 _COSTLY = Depends(rate_limit(30, 60, per_user=True))
@@ -164,6 +180,10 @@ async def approve_application(
     """Approve a pending application and enqueue it for automated submission."""
     try:
         dispatch.require_live_apply()
+        # Boards and users without the live-apply entitlement never reach the queue.
+        staged = await app_service.get_application(db, app_id)
+        if staged.status in (ApplicationStatus.PENDING_REVIEW, ApplicationStatus.QUEUED):
+            await dispatch.assert_live_apply_allowed(db, staged)
     except dispatch.LiveApplyDisabledError as exc:
         return _live_apply_disabled(exc)  # type: ignore[return-value]
     app = await app_service.approve_application(db, app_id)
@@ -280,23 +300,180 @@ async def get_cover_letter_text(
     return CoverLetterTextResponse(text=text[:MAX_TEXT_CHARS], format=fmt)
 
 
+async def _sign_key(user_id: str, key: object) -> str | None:
+    """A short-lived signed URL for one of the user's screenshots (None for anything else)."""
+    if not isinstance(key, str) or not is_screenshot_key(user_id, key):
+        return None
+    try:
+        return await StorageService(get_storage(), user_id).url_for(
+            key, expires_in=SIGNED_URL_TTL_S
+        )
+    except Exception as exc:
+        logger.warning("screenshot_sign_failed", error=type(exc).__name__)
+        return None
+
+
+async def _intervention_response(
+    user_id: str, entry: dict[str, Any]
+) -> InterventionRequestResponse:
+    summary = entry.get("summary")
+    return InterventionRequestResponse.model_validate(
+        {
+            **{k: entry.get(k) for k in ("request_id", "application_id", "kind", "prompt")},
+            "host": entry.get("host") or "",
+            "expires_at": entry.get("expires_at") or "",
+            "options": entry.get("options"),
+            "summary": summary if isinstance(summary, dict) else None,
+            "screenshot_url": await _sign_key(user_id, entry.get("screenshot_key")),
+        }
+    )
+
+
+@router.get(
+    "/interventions/pending",
+    response_model=list[InterventionRequestResponse],
+    summary="Requests waiting for the current user (reload / reconnect recovery)",
+)
+async def list_pending_interventions(
+    user: CurrentUser,
+    redis: Redis | None = Depends(get_redis),
+) -> list[InterventionRequestResponse]:
+    """Open human-in-the-loop requests of the caller, oldest first (empty when none)."""
+    if redis is None:
+        return []
+    out: list[InterventionRequestResponse] = []
+    for entry in await iv.list_pending(redis, user.id):
+        with contextlib.suppress(ValueError):
+            out.append(await _intervention_response(user.id, entry))
+    return out
+
+
 @router.post(
     "/{app_id}/intervention",
-    response_model=dict,
-    summary="Resolve a pending CAPTCHA/2FA intervention",
+    response_model=InterventionAccepted,
+    status_code=202,
+    summary="Answer, approve, reject or dismiss a pending request",
+    responses={
+        404: {"description": "Unknown or expired request"},
+        409: {"description": "The application is not applying"},
+    },
 )
 async def resolve_application_intervention(
     app_id: str,
     data: ApplicationIntervention,
+    user: CurrentUser,
     db: AsyncSession = Depends(get_tenant_db),
     redis: Redis | None = Depends(get_redis),
-) -> dict[str, Any]:
-    """Deliver the user's response to a worker waiting on a CAPTCHA/2FA challenge."""
-    await app_service.get_application(db, app_id)  # 404 + tenant-ownership check
+) -> InterventionAccepted:
+    """Deliver the user's decision to the run blocked on ``request_id``.
+
+    The request must be in the CALLER's pending set (ownership), the application must still be
+    ``applying``, and exactly one answer is accepted per request.
+    """
+    app = await app_service.get_application(db, app_id)  # 404 + tenant-ownership check
     if redis is None:
-        return {"resolved": False, "detail": "intervention channel unavailable"}
-    await resolve_intervention(redis, app_id, data.response)
-    return {"resolved": True}
+        raise HTTPException(status_code=503, detail="intervention channel unavailable")
+    request_id, action, answer = data.request_id, data.action, data.answer
+    if request_id is None:  # legacy ``{response}``: the application's single pending request
+        mine = [
+            e for e in await iv.list_pending(redis, user.id) if e.get("application_id") == app_id
+        ]
+        if len(mine) != 1:
+            raise RecordNotFoundError("Intervention request", app_id)
+        request_id, action, answer = mine[0]["request_id"], "answer", data.response
+    entry = await iv.get_pending(redis, user.id, request_id)
+    if entry is None or entry.get("application_id") != app_id:
+        raise RecordNotFoundError("Intervention request", request_id)
+    if app.status != ApplicationStatus.APPLYING:
+        raise IntegrityError("The application is no longer applying")
+    decision_kind = entry.get("kind") in iv.DECISION_KINDS
+    if action in ("approve", "reject") and not decision_kind:
+        raise HTTPException(status_code=422, detail="approve/reject only applies to approvals")
+    if action == "answer" and decision_kind:
+        raise HTTPException(status_code=422, detail="this request is approved or rejected")
+    if not await iv.post_answer(redis, user.id, request_id, str(action), answer):
+        raise RecordNotFoundError("Intervention request", request_id)  # lost the race
+    return InterventionAccepted()
+
+
+@router.get(
+    "/{app_id}/run",
+    response_model=RunEvidenceResponse,
+    summary="What the latest live run showed",
+    responses={404: {"description": "The application has no live run"}},
+)
+async def get_application_run(
+    app_id: str,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_tenant_db),
+) -> RunEvidenceResponse:
+    """Outcome, stop reason, confirmation, failure class and message, screenshots and cost."""
+    app = await app_service.get_application(db, app_id)
+    traj = (
+        await db.execute(
+            select(RunTrajectory)
+            .where(RunTrajectory.application_id == app_id)
+            .order_by(RunTrajectory.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if app.outcome is None and traj is None:
+        raise RecordNotFoundError("Run", app_id)
+    ev: dict[str, Any] = (
+        app.submission_evidence if isinstance(app.submission_evidence, dict) else {}
+    )
+    fclass = ev.get("failure_class") or (
+        traj.failure_class.value if traj and traj.failure_class else None
+    )
+    if app.status == ApplicationStatus.APPLIED:
+        fclass = None
+    shots = [u for k in (app.browser_screenshots or []) if (u := await _sign_key(user.id, k))]
+    outcome = app.outcome or (traj.outcome if traj else None) or "error"
+    return RunEvidenceResponse(
+        outcome=outcome,
+        stop_reason=ev.get("stop_reason") or (traj.stop_reason if traj else None),
+        confirmation_id=app.confirmation_id,
+        confirmation_text=ev.get("confirmation_text"),
+        failure_class=fclass,
+        failure_message=failure_message(fclass) if fclass else None,
+        final_url=ev.get("final_url"),
+        screenshots=shots,
+        cost_usd=ev.get("cost_usd", traj.cost_usd if traj else None),
+        duration_s=ev.get("duration_s", traj.duration_ms / 1000 if traj else None),
+        steps=ev.get("steps", len(traj.steps) if traj else None),
+        started_at=ev.get("started_at"),
+        finished_at=ev.get("finished_at"),
+    )
+
+
+@files_router.get("/{key:path}", include_in_schema=False)
+async def serve_signed_file(key: str, expires: int, sig: str) -> Response:
+    """Serve one local-storage screenshot for a valid, unexpired HMAC signature.
+
+    Only ``users/<id>/screenshots/`` images are served; every failure is the same bare 404 so
+    the route is no oracle for keys or signatures.
+    """
+    not_found = Response(status_code=404)
+    storage = get_storage()
+    if not isinstance(storage, LocalFileStorage) or expires < int(time.time()):
+        return not_found
+    parts = key.split("/")
+    if len(parts) < 4 or parts[0] != "users" or parts[2] != "screenshots" or ".." in parts:
+        return not_found
+    if not hmac.compare_digest(storage._sign(key, expires), sig):
+        return not_found
+    media = _IMAGE_TYPES.get(Path(key).suffix.lower())
+    if media is None:
+        return not_found
+    try:
+        data = await storage.get(key)
+    except (FileNotFoundError, ValueError, OSError):
+        return not_found
+    return Response(
+        data,
+        media_type=media,
+        headers={"Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.put(

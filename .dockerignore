@@ -1,21 +1,30 @@
-**/*.egg-info
+# Docker (BuildKit and the classic builder) match with Go filepath.Match plus the "**" extension:
+# a leading "**/" matches at any depth INCLUDING the context root, so these cover nested copies.
+**/.git
 **/.env*
-**/.pytest_cache
+**/*.egg-info
+**/*.pyc
 **/__pycache__
-**/cdk.out
+**/.mypy_cache
+**/.pytest_cache
+**/.ruff_cache
+**/.venv
+**/venv
 **/node_modules
-*.egg-info
-*.pyc
+**/cdk.out
+**/data
+**/test-results
+**/playwright-report
+**/e2e/.auth
+**/e2e/artifacts
+**/coverage
+**/.coverage
+**/*.log
+
+# Root-level fallbacks (same intent, explicit)
+.git
 .env
 .env*
-.git
-.mypy_cache
-.pytest_cache
-.pytest_cache
-.ruff_cache
 .venv
-__pycache__
 data/
 infra/cdk.out
-node_modules
-node_modules

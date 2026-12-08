@@ -1,0 +1,20 @@
+# Normalise text files to LF in the repo; checkout eol follows the platform by default.
+* text=auto
+
+# Files executed inside Linux containers / bash must stay LF even on a Windows checkout
+# (a CRLF shebang or entrypoint fails with "exec format error" / "bad interpreter").
+*.sh text eol=lf
+docker/entrypoint.sh text eol=lf
+**/entrypoint.sh text eol=lf
+infra/scripts/* text eol=lf
+
+# Binary files: never touch line endings (an LF->CRLF rewrite shifts PDF xref offsets, corrupts
+# fixtures such as frontend/e2e/fixtures/resume.pdf, and breaks SQLite/zip containers).
+*.pdf binary
+*.docx binary
+*.db binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff binary
+*.woff2 binary

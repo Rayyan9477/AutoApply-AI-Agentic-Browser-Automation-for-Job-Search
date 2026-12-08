@@ -3,8 +3,10 @@
 from fastapi import APIRouter, Depends
 
 from app.api.deps import get_current_user, require_superuser
+from app.api.v1.account import router as account_router
 from app.api.v1.admin import router as admin_router
 from app.api.v1.analytics import router as analytics_router
+from app.api.v1.applications import files_router
 from app.api.v1.applications import router as applications_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.jobs import router as jobs_router
@@ -20,6 +22,9 @@ v1_router.include_router(auth_router, prefix="/auth", tags=["Auth"])
 
 # Meta is public (feature flags for the pre-login UI).
 v1_router.include_router(meta_router, prefix="/meta", tags=["Meta"])
+
+# Signed screenshot URLs are loaded by <img> (no auth header); the HMAC signature is the guard.
+v1_router.include_router(files_router, prefix="/files", include_in_schema=False)
 
 # All other routers require an authenticated user (router-level guard).
 _auth = [Depends(get_current_user)]
@@ -38,6 +43,8 @@ v1_router.include_router(
     tags=["Platform Sessions"],
     dependencies=_auth,
 )
+
+v1_router.include_router(account_router, prefix="/account", tags=["Account"], dependencies=_auth)
 
 # Admin/health routes require a superuser.
 v1_router.include_router(

@@ -65,13 +65,20 @@ class LLMSettings(BaseSettings):
     # Per-user cap on the UTC calendar month's LLM spend (USD). ``<= 0`` disables enforcement.
     # Soft cap: one in-flight call or run may overshoot it.
     user_monthly_budget_usd: float = Field(default=2.0)
+    # Per-user cap for users with ``user_settings.live_apply_enabled`` (admin-set): live browser
+    # applies cost far more than drafting. ``<= 0`` disables enforcement for those users.
+    live_apply_user_monthly_budget_usd: float = Field(default=20.0)
     # Platform-wide cap on the UTC calendar month's LLM spend (USD). ``<= 0`` disables it.
     platform_monthly_budget_usd: float = Field(default=50.0)
     # If the platform-spend lookup fails: True lets the call through, False blocks it.
     # Must stay False in production (enforced by Settings.production_problems).
     platform_budget_fail_open: bool = False
 
-    @field_validator("user_monthly_budget_usd", "platform_monthly_budget_usd")
+    @field_validator(
+        "user_monthly_budget_usd",
+        "live_apply_user_monthly_budget_usd",
+        "platform_monthly_budget_usd",
+    )
     @classmethod
     def validate_budget(cls, v: float) -> float:
         """Clamp a negative budget to 0 (disabled)."""
@@ -91,34 +98,102 @@ class LLMSettings(BaseSettings):
 
 
 class BrowserSettings(BaseSettings):
-    """Browser automation configuration."""
+    """Browser automation configuration (browser-use 1.x engine; see docs plan 2026-12-08)."""
 
-    model_config = SettingsConfigDict(env_prefix="BROWSER__")
+    # extra="ignore": retired 0.x variables (KEEP_ALIVE, USE_VISION, USER_DATA_DIR, MAX_FAILURES,
+    # STEP_TIMEOUT) may still sit in a deployed .env and must not crash startup.
+    model_config = SettingsConfigDict(env_prefix="BROWSER__", extra="ignore")
 
     headless: bool = True
     max_parallel: int = 3
-    user_data_dir: str = "./data/sessions/chrome_profile"
-    keep_alive: bool = True
-    max_steps: int = 50
-    max_failures: int = 3
-    step_timeout: int = 120
-    use_vision: str = "auto"
     # When False (default), the worker uses a placeholder submit so the loop is
     # demoable/CI-safe. Set True (with a real browser + assisted-login session) to drive
     # the live browser-use apply (run_apply).
     live_apply: bool = False
-    # How long the apply agent's ``request_human_help`` tool waits for the user to answer a
-    # CAPTCHA/2FA prompt before giving up (seconds).
+    # How long one blocking human-help tool call (CAPTCHA/2FA/approval) waits for the user (s).
     intervention_timeout_s: int = Field(default=300, gt=0)
     # Per-board cap (seconds) on a job-board search (each drives a real browser); a board that
     # overruns is cut off and reported as a warning instead of hanging the search request.
     search_timeout_s: int = Field(default=90, gt=0)
+
+    # --- LLM behaviour inside the agent -------------------------------------------------
+    # Extended thinking effort passed to Agent(reasoning=...). "off" disables it.
+    reasoning: Literal["off", "low", "medium"] = "low"
+    # Compaction threshold (the library default of window*4 would only compact at ~3M chars).
+    max_context_chars: int = Field(default=400_000, gt=0)
+    use_judge: bool = True
+    # Hard per-run cap. Spend stops before the next request once spent + reserve >= cap.
+    run_budget_usd: float = Field(default=2.0, gt=0)
+    budget_reserve_usd: float = Field(default=0.10, ge=0)
+    # Binding plan 8.1 caps: $1.00 single-page forms, $2.50 wizards / long forms. Use
+    # ``run_budget_for(ats_family)`` to build ``ApplyRequest.budget_usd``.
+    run_budget_single_page_usd: float = Field(default=1.0, gt=0)
+    run_budget_usd_by_family: dict[str, float] = Field(
+        default_factory=lambda: {
+            "workday": 2.5,
+            "icims": 2.5,
+            "taleo": 2.5,
+            "oracle": 2.5,
+            "successfactors": 2.5,
+        }
+    )
+
+    # --- Run limits -----------------------------------------------------------------------
+    max_steps: int = Field(default=60, gt=0)
+    max_steps_by_family: dict[str, int] = Field(
+        default_factory=lambda: {
+            "workday": 90,
+            "icims": 80,
+            "taleo": 90,
+            "oracle": 80,
+            "successfactors": 80,
+        }
+    )
+    run_timeout_s: int = Field(default=1200, gt=0)
+    # Extra wall-clock added to run(timeout=...) so human waits do not eat the agent's budget.
+    intervention_allowance_s: int = Field(default=600, ge=0)
+    max_interventions: int = Field(default=3, ge=0)
+
+    # --- Chromium launch ------------------------------------------------------------------
+    chromium_path: str = ""  # empty = discover (Playwright cache / system Chrome)
+    window_w: int = Field(default=1400, gt=0)
+    window_h: int = Field(default=850, gt=0)
+    screenshots_keep: int = Field(default=8, ge=0)
+
+    # --- Pacing / queueing ----------------------------------------------------------------
+    per_user_concurrency: int = Field(default=1, ge=1)
+    per_host_min_interval_s: int = Field(default=600, ge=0)
+    queue_name: str = "arq:browser"
+
+    # --- Safety ---------------------------------------------------------------------------
+    # approve = ask the user before the final submit (default); auto = admin/test only;
+    # dry_run = never submit.
+    submit_mode: Literal["approve", "auto", "dry_run"] = "approve"
+    # process = engine runs in an isolated child process (required in production);
+    # inprocess = tests / eval runner / Windows dev only.
+    isolation: Literal["process", "inprocess"] = "process"
+    # Chromium --host-resolver-rules for the offline test bed. Test only; production rejects it.
+    test_bed_host_rules: str = ""
 
     @field_validator("max_parallel")
     @classmethod
     def validate_max_parallel(cls, v: int) -> int:
         """Clamp parallelism to 1-5 range."""
         return max(1, min(5, v))
+
+    def max_steps_for(self, ats_family: str | None) -> int:
+        """Per-family step budget, falling back to ``max_steps``."""
+        if ats_family:
+            return self.max_steps_by_family.get(ats_family.lower(), self.max_steps)
+        return self.max_steps
+
+    def run_budget_for(self, ats_family: str | None) -> float:
+        """Per-run USD cap: wizard families get the larger cap, everything else single-page."""
+        if ats_family:
+            return self.run_budget_usd_by_family.get(
+                ats_family.lower(), self.run_budget_single_page_usd
+            )
+        return self.run_budget_single_page_usd
 
 
 class AuthSettings(BaseSettings):
@@ -170,6 +245,8 @@ class RetentionSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="RETENTION__")
 
     trajectory_days: int = 90
+    # Gzipped model-message history of each browser run (runs/<app>/<traj>/history.json.gz)
+    history_days: int = 90
     screenshot_days: int = 30
     verification_token_days: int = 7
     refresh_token_days: int = 30
@@ -233,6 +310,11 @@ class SecretsSettings(BaseSettings):
     kms_region: str = "us-east-1"
     dek_cache_ttl_s: int = 300
     dek_cache_max: int = 256
+    # Refuse legacy ``envelope-fernet-v1`` blobs (no user/kind binding), which a copied row would
+    # otherwise decrypt for a different owner. Default off so existing rows still read; enable
+    # ONLY after ``CredentialStore.rotate_all`` has re-bound every row:
+    # deploy, rotate_all, then set SECRETS__REFUSE_LEGACY=true.
+    refuse_legacy: bool = False
 
 
 class StorageSettings(BaseSettings):
@@ -419,6 +501,8 @@ class Settings(BaseSettings):
             problems.append(
                 "REGISTRATION_MODE=open requires REGISTRATION_ALLOW_OPEN_IN_PROD=true in production"
             )
+        if not self.support_email.strip():
+            problems.append("SUPPORT_EMAIL must be set in production (shown to users, Reply-To)")
         if self.llm.platform_budget_fail_open:
             problems.append("LLM__PLATFORM_BUDGET_FAIL_OPEN must be false in production")
         if self.llm.platform_monthly_budget_usd <= 0:
@@ -478,6 +562,18 @@ class Settings(BaseSettings):
             problems.append("PARSER__ISOLATION must be 'process' in production")
         if not self.lockout.enabled:
             problems.append("LOCKOUT__ENABLED must be true in production")
+        if self.browser.isolation != "process":
+            problems.append("BROWSER__ISOLATION must be 'process' in production")
+        if self.browser.test_bed_host_rules.strip():
+            problems.append("BROWSER__TEST_BED_HOST_RULES must be empty in production")
+        if self.browser.submit_mode == "auto":
+            problems.append("BROWSER__SUBMIT_MODE must not be 'auto' in production")
+        if self.browser.live_apply:
+            # Remove once the A2+G isolation gate has passed (plan section 9.4).
+            problems.append(
+                "BROWSER__LIVE_APPLY must stay false in production until the A2+G isolation "
+                "gate passes"
+            )
         return problems
 
 
