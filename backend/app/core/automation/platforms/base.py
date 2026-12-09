@@ -15,17 +15,17 @@ from urllib.parse import quote, urlencode
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.automation.text_sanitize import (
+    MAX_QUERY_CHARS as MAX_QUERY_CHARS,  # re-exported for existing importers
+)
+from app.core.automation.text_sanitize import (
+    sanitize_user_text as sanitize_user_text,  # re-exported: apply.py, board code
+)
+
 logger = structlog.get_logger(__name__)
 
 
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _FILTER_VALUE_RE = re.compile(r"^[A-Za-z0-9 _\-+.,<>=$]{1,40}$")
-MAX_QUERY_CHARS = 200
-
-
-def sanitize_user_text(text: str) -> str:
-    """Strip control characters/newlines and cap length (prompt-injection hygiene)."""
-    return _CONTROL_RE.sub(" ", str(text)).strip()[:MAX_QUERY_CHARS]
 
 
 def build_search_url(base: str, **params: str) -> str:
