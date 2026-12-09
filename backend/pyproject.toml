@@ -122,6 +122,8 @@ addopts = "--strict-markers -v"
 markers = [
     "browser: needs a real Chromium (tier-1 engine tests against the local test bed)",
     "live_llm: calls the real LLM (costs money; opt-in)",
+    "linux: needs a Linux host",
+    "linux_root: needs a Linux host and root (uid isolation)",
 ]
 
 [tool.ruff]

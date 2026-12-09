@@ -46,7 +46,14 @@ def create_access_token(sub: str, *, expires_minutes: int | None = None) -> str:
     auth = get_settings().auth
     minutes = expires_minutes if expires_minutes is not None else auth.access_token_expire_minutes
     now = datetime.now(UTC)
-    payload = {"sub": sub, "type": "access", "iat": now, "exp": now + timedelta(minutes=minutes)}
+    payload = {
+        "sub": sub,
+        "type": "access",
+        "iat": now,
+        # Millisecond precision so a credential-change stamp can reject same-second tokens.
+        "iat_ms": int(now.timestamp() * 1000),
+        "exp": now + timedelta(minutes=minutes),
+    }
     return jwt.encode(payload, _secret(), algorithm=auth.algorithm)
 
 
@@ -57,6 +64,7 @@ def create_ws_ticket(sub: str) -> str:
     payload = {
         "sub": sub,
         "type": "ws_ticket",
+        "jti": secrets.token_urlsafe(16),
         "iat": now,
         "exp": now + timedelta(seconds=auth.ws_ticket_expire_seconds),
     }

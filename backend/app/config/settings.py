@@ -172,6 +172,17 @@ class BrowserSettings(BaseSettings):
     # process = engine runs in an isolated child process (required in production);
     # inprocess = tests / eval runner / Windows dev only.
     isolation: Literal["process", "inprocess"] = "process"
+    # --- process isolation (docs/superpowers/plans/2026-12-08-a2-process-isolation-spec.md) ---
+    isolation_uid_base: int | None = Field(default=None, ge=1000)  # Linux: slot k = base + k
+    isolation_gid: int | None = Field(default=None, ge=1000)
+    isolation_uid_slots: int = Field(default=1, ge=1, le=16)
+    run_root: str = ""  # "" = <tempdir>/aa-runs; the resolved path must be <= 60 bytes
+    child_start_timeout_s: int = Field(default=60, ge=10, le=300)
+    child_cancel_grace_s: int = Field(default=10, ge=5, le=12)
+    child_heartbeat_timeout_s: int = Field(default=60, ge=15, le=600)
+    child_max_procs: int = Field(default=4096, ge=512, le=16384)  # RLIMIT_NPROC, uid level only
+    bedrock_role_arn: str = ""  # required at uid level
+    chrome_no_sandbox: bool = False  # Lane G decides (D14)
     # Chromium --host-resolver-rules for the offline test bed. Test only; production rejects it.
     test_bed_host_rules: str = ""
 
@@ -186,6 +197,35 @@ class BrowserSettings(BaseSettings):
         if ats_family:
             return self.max_steps_by_family.get(ats_family.lower(), self.max_steps)
         return self.max_steps
+
+    def isolation_gate_problems(self, *, platform: str | None = None) -> list[str]:
+        """Rules a live-apply deployment must meet before the A2+G gate can be lifted (16.2)."""
+        import re
+        import sys
+
+        plat = platform or sys.platform
+        problems: list[str] = []
+        if not plat.startswith("linux"):
+            problems.append("live apply needs a Linux worker (dedicated UID isolation)")
+        if self.isolation != "process":
+            problems.append("BROWSER__ISOLATION must be 'process' when BROWSER__LIVE_APPLY is true")
+        if self.isolation_uid_base is None or self.isolation_gid is None:
+            problems.append(
+                "BROWSER__ISOLATION_UID_BASE and BROWSER__ISOLATION_GID must be set for live apply"
+            )
+        if self.isolation_uid_slots < self.max_parallel:
+            problems.append("BROWSER__ISOLATION_UID_SLOTS must be >= BROWSER__MAX_PARALLEL")
+        if not re.match(r"^arn:aws:iam::\d{12}:role/[\w+=,.@/-]+$", self.bedrock_role_arn):
+            problems.append("BROWSER__BEDROCK_ROLE_ARN must be an IAM role ARN for live apply")
+        if self.run_timeout_s + self.intervention_allowance_s + 300 > 3600:
+            problems.append(
+                "BROWSER__RUN_TIMEOUT_S + INTERVENTION_ALLOWANCE_S + 300 must be <= 3600 "
+                "(STS role-chaining cap)"
+            )
+        root = self.run_root
+        if not root or not os.path.isabs(root) or len(root.encode()) > 60:
+            problems.append("BROWSER__RUN_ROOT must be an absolute path of at most 60 bytes")
+        return problems
 
     def run_budget_for(self, ats_family: str | None) -> float:
         """Per-run USD cap: wizard families get the larger cap, everything else single-page."""
@@ -569,6 +609,9 @@ class Settings(BaseSettings):
         if self.browser.submit_mode == "auto":
             problems.append("BROWSER__SUBMIT_MODE must not be 'auto' in production")
         if self.browser.live_apply:
+            problems.extend(self.browser.isolation_gate_problems())
+            if not self.redis.host:
+                problems.append("REDIS__HOST must be set when BROWSER__LIVE_APPLY is true")
             # Remove once the A2+G isolation gate has passed (plan section 9.4).
             problems.append(
                 "BROWSER__LIVE_APPLY must stay false in production until the A2+G isolation "

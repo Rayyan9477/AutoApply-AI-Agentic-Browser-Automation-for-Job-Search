@@ -21,6 +21,7 @@ services:
       - ENVIRONMENT=development
 
   browser-worker:
+    profiles: ["browser"]
     command: arq app.workers.tasks.BrowserWorkerSettings
     volumes:
       - ./backend:/app

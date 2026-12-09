@@ -45,6 +45,7 @@ services:
     restart: unless-stopped
 
   browser-worker:
+    profiles: ["browser"]  # opt-in: `docker compose --profile browser up`; needs a Chrome-capable image (Lane G)
     build:
       context: .
       dockerfile: docker/Dockerfile.backend

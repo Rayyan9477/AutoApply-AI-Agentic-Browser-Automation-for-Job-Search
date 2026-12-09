@@ -15,6 +15,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up  # Dev mode wi
 - **Storage:** Pluggable async storage (`local` disk or `s3`: AWS S3 with SSE-KMS, or Cloudflare R2) with strict tenant prefixing
 - **Infra:** AWS CDK (TypeScript) app in `infra/` (ECS Fargate api + worker behind CloudFront/VPC origin/internal ALB, RDS, ElastiCache Valkey, S3, SES, Secrets Manager/KMS, WAF); manual deploy scripts in `infra/scripts`, no CI/CD. See `docs/DEPLOY_AWS.md` and `docs/ENV_REFERENCE.md`
 - **v1 posture:** invite-only (`REGISTRATION_MODE`) AI job-search copilot. Exa-only search, `BROWSER__LIVE_APPLY=false`, board search and session import disabled server-side (`FEATURES__*`), manual apply flow
+- **Live-apply engine:** browser-use 1.x engine, SubmitGuard, isolation and eval workflow are documented in `docs/BROWSER_AUTOMATION.md`
 - **Security:** Argon2id password hashing, rotating refresh tokens with reuse revocation, envelope encryption for user keys and sessions (`CredentialStore` + Fernet/KMS)
 
 ## Directory Layout

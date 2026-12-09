@@ -172,7 +172,29 @@ def create_app() -> FastAPI:
     async def metrics(request: Request) -> Response:
         if not metrics_authorized(settings, request.headers.get("authorization")):
             return Response(status_code=401)
+        await _refresh_queue_depth()
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+    async def _refresh_queue_depth() -> None:
+        """Publish arq backlogs (this API process is the only one scraped). Best-effort, bounded."""
+        from app.db.arq import get_arq_pool
+        from app.observability.metrics import queue_depth
+
+        pool = get_arq_pool()
+        if pool is None:
+            return
+        names = tuple(dict.fromkeys(("arq:queue", get_settings().browser.queue_name)))
+
+        async def _one(name: str) -> None:
+            try:
+                depth = await asyncio.wait_for(pool.zcard(name), timeout=1.0)
+                queue_depth.labels(queue_name=name).set(depth)
+            except Exception as exc:  # a metric read must never fail /metrics
+                # Unknown beats stale: NaN stops a frozen pre-outage backlog reading as current.
+                queue_depth.labels(queue_name=name).set(float("nan"))
+                logger.warning("metrics.queue_depth_failed", queue=name, error=repr(exc))
+
+        await asyncio.gather(*(_one(n) for n in names))
 
     # Exception handlers
     @app.exception_handler(AutoApplyError)

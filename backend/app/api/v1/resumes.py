@@ -23,7 +23,7 @@ from app.schemas.resume import (
     ResumeScoreResponse,
     ResumeUploadResponse,
 )
-from app.schemas.settings import CandidateProfileSchema
+from app.schemas.settings import CandidateProfileSchema, clamp_candidate_profile
 from app.services import resume as resume_service
 
 logger = structlog.get_logger(__name__)
@@ -272,13 +272,18 @@ async def extract_profile_from_resume(
         has_contact=bool(contact),
     )
 
+    # Parsed text is hostile-sized: clamp to the schema bounds first (a violation would be a 500).
     return CandidateProfileSchema(
-        full_name=full_name,
-        email=contact.get("email", ""),
-        phone=contact.get("phone", ""),
-        linkedin_url=contact.get("linkedin", ""),
-        github_url=contact.get("github", ""),
-        summary=summary,
-        skills=skills,
-        certifications=certifications,
+        **clamp_candidate_profile(
+            {
+                "full_name": full_name,
+                "email": contact.get("email", ""),
+                "phone": contact.get("phone", ""),
+                "linkedin_url": contact.get("linkedin", ""),
+                "github_url": contact.get("github", ""),
+                "summary": summary,
+                "skills": skills,
+                "certifications": certifications,
+            }
+        )
     )

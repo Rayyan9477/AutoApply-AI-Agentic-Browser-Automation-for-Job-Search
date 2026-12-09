@@ -19,8 +19,12 @@ from app.core.ats.skill_matcher import SkillMatcher
 logger = structlog.get_logger(__name__)
 
 _EDUCATION_LEVELS: dict[str, int] = {
-    "high school": 1, "associate": 2, "bachelor": 3,
-    "master": 4, "phd": 5, "doctorate": 5,
+    "high school": 1,
+    "associate": 2,
+    "bachelor": 3,
+    "master": 4,
+    "phd": 5,
+    "doctorate": 5,
 }
 
 # Abbreviated degrees ("B.S.", "MSc", "Ph.D.") carry no spelled-out level word. Bare
@@ -54,20 +58,29 @@ _CONTEXT = (
     rf"|/\s*{_DEGREE_WORD}|,\s*{_DEGREE_WORD}|or\s+{_DEGREE_WORD}))"
 )
 _EDUCATION_REQUIREMENTS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(
-        rf"{_L}(?:bachelor(?:{_APOS}?s)?|b\.(?:s|a|sc|eng|tech)\.?|bsc){_R}"
-        rf"|{_BARE}(?:bs|ba){_CONTEXT}"
-    ), "bachelor"),
-    (re.compile(
-        rf"{_L}(?<!scrum\s)(?:master(?:{_APOS}?s)?(?=\s+(?:of|in|degree)\b)|master{_APOS}?s{_R})"
-        rf"|{_L}(?:m\.(?:s|a|sc|eng)\.?|msc|mba){_R}"
-        rf"|{_BARE}(?:ms|(?<!,\s)ma){_CONTEXT}"  # ", MA" is a state code (Boston, MA)
-    ), "master"),
+    (
+        re.compile(
+            rf"{_L}(?:bachelor(?:{_APOS}?s)?|b\.(?:s|a|sc|eng|tech)\.?|bsc){_R}"
+            rf"|{_BARE}(?:bs|ba){_CONTEXT}"
+        ),
+        "bachelor",
+    ),
+    (
+        re.compile(
+            rf"{_L}(?<!scrum\s)(?:master(?:{_APOS}?s)?(?=\s+(?:of|in|degree)\b)|master{_APOS}?s{_R})"
+            rf"|{_L}(?:m\.(?:s|a|sc|eng)\.?|msc|mba){_R}"
+            rf"|{_BARE}(?:ms|(?<!,\s)ma){_CONTEXT}"  # ", MA" is a state code (Boston, MA)
+        ),
+        "master",
+    ),
     (re.compile(rf"{_L}(?:ph\.?d\.?|d\.phil|doctorate|doctor(?=\s+of\b)){_R}"), "phd"),
-    (re.compile(
-        rf"{_L}(?:associate(?:{_APOS}s)?(?=\s+(?:of|in|degree)\b)|associate{_APOS}s"
-        rf"|associates\s+degree|a\.a\.s?\.?|a\.s\.){_R}"
-    ), "associate"),
+    (
+        re.compile(
+            rf"{_L}(?:associate(?:{_APOS}s)?(?=\s+(?:of|in|degree)\b)|associate{_APOS}s"
+            rf"|associates\s+degree|a\.a\.s?\.?|a\.s\.){_R}"
+        ),
+        "associate",
+    ),
     (re.compile(rf"{_L}(?:high\s+school|ged|diploma){_R}"), "high school"),
 ]
 
@@ -159,12 +172,15 @@ class ResumeScorer:
             job_metadata.get("preferred_skills", []),
         )
         keyword_score, keyword_matches = self._keyword_analyzer.analyze_keywords(
-            resume_text, job_description,
+            resume_text,
+            job_description,
         )
         experience = candidate_profile.get("experience") or []
         if experience:
             exp_score, exp_matches = self._experience_analyzer.analyze_experience(
-                experience, job_description, job_metadata,
+                experience,
+                job_description,
+                job_metadata,
             )
         else:
             # Nothing dated to score: exclude the factor instead of scoring it 0, which
@@ -172,13 +188,12 @@ class ResumeScorer:
             exp_score, exp_matches = 0.0, []
         edu_score, edu_matches = self._score_education(
             candidate_profile.get("education", []),
-            job_description, job_metadata,
+            job_description,
+            job_metadata,
         )
 
         w = self._weights
-        weighted = (
-            w.skills * skill_score + w.education * edu_score + w.keywords * keyword_score
-        )
+        weighted = w.skills * skill_score + w.education * edu_score + w.keywords * keyword_score
         if experience:
             overall = weighted + w.experience * exp_score
         else:
@@ -187,8 +202,12 @@ class ResumeScorer:
         overall = min(max(overall, 0.0), 1.0)
 
         suggestions = self._generate_suggestions(
-            skill_score, exp_score if experience else None, edu_score, keyword_score,
-            missing_req, missing_pref,
+            skill_score,
+            exp_score if experience else None,
+            edu_score,
+            keyword_score,
+            missing_req,
+            missing_pref,
         )
         if not experience:
             suggestions.append(NO_EXPERIENCE_SUGGESTION)
@@ -207,9 +226,12 @@ class ResumeScorer:
             improvement_suggestions=suggestions,
         )
         logger.info(
-            "resume_scorer.scored", overall=details.overall_score,
-            skills=details.skill_score, experience=details.experience_score,
-            education=details.education_score, keywords=details.keyword_score,
+            "resume_scorer.scored",
+            overall=details.overall_score,
+            skills=details.skill_score,
+            experience=details.experience_score,
+            education=details.education_score,
+            keywords=details.keyword_score,
         )
         return details
 
@@ -228,12 +250,10 @@ class ResumeScorer:
             return 0.5, [], []
 
         missing_required = [
-            s for s in required_skills
-            if not self._skill_matcher.has_skill(candidate_skills, s)
+            s for s in required_skills if not self._skill_matcher.has_skill(candidate_skills, s)
         ]
         missing_preferred = [
-            s for s in preferred_skills
-            if not self._skill_matcher.has_skill(candidate_skills, s)
+            s for s in preferred_skills if not self._skill_matcher.has_skill(candidate_skills, s)
         ]
         req_matched = len(required_skills) - len(missing_required)
         pref_matched = len(preferred_skills) - len(missing_preferred)
@@ -268,12 +288,14 @@ class ResumeScorer:
         for edu in candidate_education:
             degree = edu.get("degree", "")
             rank = self._education_rank(degree)
-            matches.append({
-                "degree": degree,
-                "institution": edu.get("institution", "Unknown"),
-                "rank": rank,
-                "meets_requirement": rank >= required_rank,
-            })
+            matches.append(
+                {
+                    "degree": degree,
+                    "institution": edu.get("institution", "Unknown"),
+                    "rank": rank,
+                    "meets_requirement": rank >= required_rank,
+                }
+            )
             best_rank = max(best_rank, rank)
 
         if best_rank >= required_rank:
@@ -304,16 +326,18 @@ class ResumeScorer:
         return 0
 
     def _generate_suggestions(
-        self, skill_score: float, exp_score: float | None,
-        edu_score: float, kw_score: float,
-        missing_req: list[str], missing_pref: list[str],
+        self,
+        skill_score: float,
+        exp_score: float | None,
+        edu_score: float,
+        kw_score: float,
+        missing_req: list[str],
+        missing_pref: list[str],
     ) -> list[str]:
         """Generate actionable improvement suggestions (``exp_score`` None = not scored)."""
         suggestions: list[str] = []
         if missing_req:
-            suggestions.append(
-                f"Add required skills to your resume: {', '.join(missing_req[:5])}"
-            )
+            suggestions.append(f"Add required skills to your resume: {', '.join(missing_req[:5])}")
         if len(missing_pref) > 2:
             suggestions.append(
                 f"Consider highlighting preferred skills: {', '.join(missing_pref[:3])}"
