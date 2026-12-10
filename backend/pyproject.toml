@@ -12,6 +12,10 @@ dependencies = [
     "starlette>=1.10.0,<2",
     "uvicorn[standard]>=0.31.1",
     "python-multipart>=0.0.31",  # security floor (7 advisories below 0.0.31)
+    # GHSA-g36m-r6gw-cj73 (anyio >=4.5.0,<=4.16.0, NO fixed release yet; a repo-level GitHub
+    # advisory, not in OSV): run_process/open_process given ONE PathLike runs it through a shell.
+    # Accepted as unreachable: no app code calls either (guard: test_dependency_baseline) and the
+    # dependencies pass argument lists. Raise the floor once anyio ships a fix.
     "anyio>=4.14.2,<5",  # security floor: GHSA-82r6 / GHSA-5p39 (<4.14.2), GHSA-3w57 (4.14.0-4.14.1)
     "websockets>=15.0.1",
 

@@ -21,7 +21,21 @@ websocket to the browser:
   leaves the browser. A WebSocket handshake is the exception: Fetch cannot pause it, the
   resolver rules contain it and ``Network.webSocketCreated`` records an off-list one in
   ``egress_denied``. Production keeps the private / metadata denylist only (no bare ``'*'``);
-* the submit lock (owner decision D3): ``arm_submit_guard()`` at the submit gate adds
+* the TENANT PIN (``tenant_pins``, ``runtime.tenant``): on a path-tenant ATS host
+  (``jobs.lever.co/<slug>``) browser-use can only scope secrets and navigation by HOST, so every
+  employer on the host would be typable. Every DOCUMENT request under a pinned root (any frame,
+  any method) is judged by ``tenant.decide`` and failed with ``BlockedByClient`` unless it is the
+  pinned tenant, a vendor alias / tenant-less page reached from it (a tenant-less non-GET only at
+  a reviewed submit endpoint). A non-GET fetch / XHR / beacon there addressed to ANOTHER tenant
+  (``tenant.write_off_pin``) is failed too: injected JS must not post the typed form to another
+  employer, while the vendor's own one-segment endpoints (``/parseResume``) keep working.
+  The per-target patterns are in force before a target runs, and (production) a SESSION-LESS
+  ``Fetch.enable`` with the same patterns catches a popup's first navigation and a worker's
+  requests; a bed run's ``'*'`` gate already does. Commits Fetch never sees (pushState routing,
+  bfcache) are caught by ``Page.frameNavigated`` / ``Page.navigatedWithinDocument`` on EVERY frame
+  -> ``on_tenant_violation``. A refused non-GET request, or such a commit, halts the run
+  (``tenant_violation``);
+* the submit lock (owner decision D3):``arm_submit_guard()`` at the submit gate adds
   ``XHR`` / ``Fetch`` / ``Document`` / ``Ping`` Fetch patterns to every page / non-vendor iframe
   target (and every shared worker; a CAPTCHA vendor frame is never paused by the lock), and
   ``Fetch.requestPaused`` is answered by ``SubmitGuard`` (a repeat of a spent submit request is
@@ -49,6 +63,7 @@ from typing import Any
 
 import structlog
 
+from app.core.automation.runtime import tenant
 from app.core.automation.runtime.captcha_guard import (
     Interstitial,
     InterstitialAction,
@@ -102,6 +117,9 @@ INTERSTITIAL_GRACE_S = 20.0
 _MAX_EGRESS_DENIED = 200  # requests the test-bed allowlist refused, kept for the run's signals
 # Resource types the submit lock pauses once armed (never a bare '*': Turnstile and friends).
 _GUARD_RESOURCE_TYPES = ("XHR", "Fetch", "Document", "Ping")
+# Besides Documents, the requests a page script can send the form's data with (fetch, XHR,
+# sendBeacon): under a pinned root, a non-GET one addressed to another tenant is refused.
+_TENANT_WRITE_TYPES = ("XHR", "Fetch", "Ping")
 _MAX_BODY_CHECKS = 64  # top-level 403 documents whose body is still to be read
 _MAX_BODY_BYTES = 512 * 1024
 _MAX_WAIT_KINDS = 8
@@ -441,6 +459,14 @@ class EngineCdp:
     # (owner decision D2); production keeps the private / metadata denylist until the owner approves
     # a per-ATS infrastructure list.
     allowed_domains: Sequence[str] = ()
+    # ``{root: key}``: the path-tenant ATS roots whose Documents are pinned to one tenant. Comes
+    # only from the parent's preflight data, never learned from the page (a pin learned from the
+    # first page that shows up could be poisoned).
+    tenant_pins: Mapping[str, str] = field(default_factory=dict)
+    # called (root) when a refused request or a commit is a HALT-worthy tenant violation: a
+    # refused non-GET Document or write (another company's form was POSTed), or a document /
+    # same-document commit on another tenant. A refused GET navigation alone is only recorded.
+    on_tenant_violation: Callable[[str], None] | None = None
     on_ui_event: Callable[[str, str], None] | None = None
     # called (url of the CAPTCHA frame or page) when a pointer event or a TRUSTED keyboard
     # activation / text entry lands inside a CAPTCHA (a vendor document, an in-process vendor
@@ -465,6 +491,9 @@ class EngineCdp:
     blocked_log: list[BlockedRequest] = field(default_factory=list)
     # requests the test-bed egress allowlist failed (bounded; the run's ``egress_denied`` signals)
     egress_denied: list[BlockedRequest] = field(default_factory=list)
+    # tenant-pin refusals (bounded; ``url`` is ``tenant:<root>``, never a URL: it can hold tokens)
+    tenant_denied: list[BlockedRequest] = field(default_factory=list)
+    tenant_denied_total: int = 0
     # the submit lock (D3): inert until ``arm_submit_guard()`` at the submit gate
     submit_guard: SubmitGuard = field(default_factory=lambda: SubmitGuard(gesture_feed=True))
     captcha_interactions: int = 0
@@ -488,6 +517,12 @@ class EngineCdp:
     _blocked: list[str] = field(default_factory=list)
     _captcha_patterns: list[str] = field(default_factory=list)
     _worker_guard: dict[str, str] = field(default_factory=dict)  # worker target -> guarded session
+    # Fetch request ids the tenant pin allowed (a redirect hop's ``redirectedRequestId`` names its
+    # predecessor), the network ids it already counted as denied, and the non-GET Documents under
+    # a pinned root whose feed to the SubmissionWatcher waits for the request to resolve
+    _tenant_allowed: dict[tuple[str, str], None] = field(default_factory=dict)
+    _tenant_seen: dict[str, None] = field(default_factory=dict)
+    _tenant_pending: dict[tuple[str, str], tuple[str, str, str]] = field(default_factory=dict)
 
     async def start(self) -> None:
         # The CAPTCHA answer gate stays CLOSED for the whole run (v1: a human solves out of band).
@@ -510,6 +545,11 @@ class EngineCdp:
             await self.conn.send(
                 "Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}
             )
+        elif self.tenant_pins:
+            # Production: the same browser-wide pause, under the pinned roots only and for the
+            # pin's resource types (a popup's first navigation can run before its per-target
+            # setup; a worker has none). A failure aborts start(): no pinned run without its pin.
+            await self.conn.send("Fetch.enable", {"patterns": self._tenant_patterns()})
         await self.conn.send(
             "Target.setAutoAttach",
             {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
@@ -589,8 +629,13 @@ class EngineCdp:
             self._on_frame_navigated(params, session_id)
         elif method == "Page.navigatedWithinDocument":
             sess = self.sessions.get(session_id or "")
+            url = str(params.get("url", ""))
+            self._note_frame(  # R4 reads the frame's current URL
+                session_id, str(params.get("frameId") or ""), "", url
+            )
+            self._tenant_commit(url, session_id)  # pushState routing: no Document request at all
             if sess and params.get("frameId") == sess.main_frame_id:
-                self._note_url(sess, params.get("url", ""))
+                self._note_url(sess, url)
         elif method == "Page.frameAttached":
             frame_id, parent = params.get("frameId"), params.get("parentFrameId")
             self._note_frame(session_id, str(frame_id or ""), str(parent or ""), None)
@@ -665,7 +710,13 @@ class EngineCdp:
             # SUBMIT_UNCONFIRMED. Still tracked above: a blocked answer still counts.
             return
         if not self.frozen:
-            self.watcher.on_request(method, rtype, url)
+            if self._tenant_defers(method, rtype, url):
+                # a non-GET Document on a pinned ATS root (or a write the pin refuses): the tenant
+                # pin may refuse it, and a refused POST never left the browser. Fed once the
+                # request resolves.
+                self._tenant_pending[key] = (url, method, rtype)
+            else:
+                self.watcher.on_request(method, rtype, url)
         elif method not in ("GET", "HEAD", "OPTIONS"):
             # Keep feeding the watcher AFTER the freeze: the request only stops counting once the
             # browser reports it blocked (a leak must still mark the application as attempted).
@@ -681,6 +732,9 @@ class EngineCdp:
             self.blocked_log.append(
                 BlockedRequest(known[0], known[1], known[2], reason or err, key[0])
             )
+        deferred = self._tenant_pending.pop(key, None)
+        if deferred is not None and not blocked:  # failed for another reason: stay conservative
+            self.watcher.on_request(deferred[1], deferred[2], deferred[0])
         pending = self._frozen_pending.pop(key, None)
         if pending is None:
             return
@@ -706,14 +760,19 @@ class EngineCdp:
 
     def _on_request_left(self, params: dict[str, Any], session_id: str | None) -> None:
         key = (session_id or "", str(params.get("requestId", "")))
+        deferred = self._tenant_pending.pop(key, None)
+        if deferred is not None:  # a response came back: the tenant pin let it through
+            self.watcher.on_request(deferred[1], deferred[2], deferred[0])
         pending = self._frozen_pending.pop(key, None)
         if pending is not None:  # a response came back: the request was NOT blocked
             self.watcher.on_request(pending[1], pending[2], pending[0])
 
     def resolve_pending(self) -> None:
-        """End of run: a post-freeze non-GET request that was never reported blocked counts."""
-        for url, method, rtype in list(self._frozen_pending.values()):
+        """End of run: a post-freeze non-GET request that was never reported blocked counts, and so
+        does a pinned-root POST that never resolved (it may have reached the server)."""
+        for url, method, rtype in [*self._tenant_pending.values(), *self._frozen_pending.values()]:
             self.watcher.on_request(method, rtype, url)
+        self._tenant_pending.clear()
         self._frozen_pending.clear()
 
     def _on_request_paused(self, params: dict[str, Any], session_id: str | None) -> Awaitable[None]:
@@ -744,6 +803,8 @@ class EngineCdp:
             or matches_pattern(url, self.extra_block_patterns)
             or matches_pattern(url, self._captcha_patterns)
         )
+        if not deny:
+            deny = self._tenant_check(params, session_id)
         if (
             not deny
             and session_id
@@ -775,6 +836,140 @@ class EngineCdp:
                 logger.warning("cdp.submit_guard_failed", error_type=type(exc).__name__)
                 deny = self.submit_guard.armed
         return self._answer_paused(session_id, request_id, deny)
+
+    # ---- tenant pin ---------------------------------------------------------------------------
+    def _tenant_defers(self, method: str, rtype: str, url: str) -> bool:
+        """A non-GET Document under a pinned root, or a write there the pin refuses: its watcher
+        feed waits (see above)."""
+        if not self.tenant_pins or method in _SAFE_METHODS:
+            return False
+        if rtype == "Document":
+            return tenant.root_of(tenant.url_host(url), self.tenant_pins) is not None
+        return rtype in _TENANT_WRITE_TYPES and bool(self._write_off_pin(url))
+
+    def _write_off_pin(self, url: str) -> str:
+        """Root when a non-GET fetch / XHR / beacon is addressed to another tenant of a pinned
+        root (``tenant.write_off_pin``), else ''. The page's own vendor calls are not judged."""
+        return tenant.write_off_pin(url, self.tenant_pins, test_bed=self.test_bed)
+
+    def _frame_url(self, session_id: str | None, frame_id: str) -> str | None:
+        """The URL the frame being navigated currently shows (None when unknown): a page's or an
+        out-of-process iframe's root frame from the session, an in-process child from the frame
+        records. The browser-wide pause carries no session: frame ids are browser-unique."""
+        if not frame_id:
+            return None
+        sess = self.sessions.get(session_id or "")
+        if sess is not None:
+            if frame_id == sess.main_frame_id:
+                return sess.url or None
+            return self._frames.get((sess.session_id, frame_id), ("", ""))[1] or None
+        for (_, fid), (_, url) in self._frames.items():
+            if fid == frame_id:
+                return url or None
+        for s in self.sessions.values():
+            if s.main_frame_id == frame_id:
+                return s.url or None
+        return None
+
+    def _tenant_check(self, params: dict[str, Any], session_id: str | None) -> bool:
+        """True = refuse this paused request (the tenant pin). Documents under a pinned root are
+        judged by ``tenant.decide`` (an allowed one is remembered so a redirect hop can continue its
+        chain); a non-GET fetch / XHR / beacon only by ``_write_off_pin``. Any error refuses (fail
+        closed)."""
+        rtype = str(params.get("resourceType", ""))
+        if not self.tenant_pins or rtype not in ("Document", *_TENANT_WRITE_TYPES):
+            return False
+        req = params.get("request") or {}
+        url, method = str(req.get("url", "")), str(req.get("method", "GET")).upper()
+        sid, rid = session_id or "", str(params.get("requestId", ""))
+        try:
+            if rtype != "Document":
+                root = "" if method in _SAFE_METHODS else self._write_off_pin(url)
+                if not root:
+                    return False  # a read, or a write to the pinned tenant / a tenant-less URL
+                verdict = tenant.Verdict(True, "write_other_tenant", root)
+            else:
+                redirected = params.get("redirectedRequestId")
+                verdict = tenant.decide(
+                    url,
+                    self.tenant_pins,
+                    frame_url=self._frame_url(session_id, str(params.get("frameId") or "")),
+                    chain_ok=(
+                        redirected is not None and (sid, str(redirected)) in self._tenant_allowed
+                    ),
+                    test_bed=self.test_bed,
+                    method=method,
+                )
+        except Exception as exc:  # never let a Document or a write through on an error
+            logger.warning("cdp.tenant_verdict_failed", error_type=type(exc).__name__)
+            verdict = tenant.Verdict(True, "error")
+        if verdict.reason == tenant.ALLOW_UNPINNED.reason:
+            return False
+        if not verdict.deny:
+            if len(self._tenant_allowed) >= _MAX_TRACKED_REQUESTS:
+                self._tenant_allowed.pop(next(iter(self._tenant_allowed)))
+            self._tenant_allowed[(sid, rid)] = None
+            return False
+        self._note_tenant_denial(
+            str(params.get("networkId") or f"{sid}/{rid}"), verdict, url, method, sid, rtype
+        )
+        if method not in _SAFE_METHODS and self.on_tenant_violation is not None:
+            self._tenant_violation(verdict.root)
+        return True
+
+    def _note_tenant_denial(
+        self,
+        net_id: str,
+        verdict: tenant.Verdict,
+        url: str,
+        method: str,
+        sid: str,
+        rtype: str = "Document",
+    ) -> None:
+        """Count a refusal once per request (the session-less and the per-target pause both see
+        it). Logs carry the root and a short hash of the tenant key, never a URL or the key."""
+        if self.frozen or net_id in self._tenant_seen:
+            return
+        if len(self._tenant_seen) >= _MAX_TRACKED_REQUESTS:
+            self._tenant_seen.pop(next(iter(self._tenant_seen)))
+        self._tenant_seen[net_id] = None
+        self.tenant_denied_total += 1
+        ref = tenant.tenant_ref(url, test_bed=self.test_bed)
+        logger.warning(
+            "cdp.tenant_denied",
+            root=verdict.root,
+            reason=verdict.reason,
+            method=method,
+            key_hash=hashlib.sha256(ref.key.encode()).hexdigest()[:8] if ref else "",
+        )
+        if len(self.tenant_denied) < _MAX_EGRESS_DENIED:
+            self.tenant_denied.append(
+                BlockedRequest(f"tenant:{verdict.root}", method, rtype, verdict.reason, sid)
+            )
+
+    def _tenant_violation(self, root: str) -> None:
+        try:
+            if self.on_tenant_violation is not None:
+                self.on_tenant_violation(root)
+        except Exception as exc:  # the CDP reader must keep running
+            logger.warning("cdp.tenant_callback_failed", error_type=type(exc).__name__)
+
+    def _tenant_commit(self, url: str, session_id: str | None) -> None:
+        """R5: a document / same-document commit on ANOTHER tenant of a pinned root, in any frame.
+        Fetch cannot see pushState routing or a bfcache restore; the tenant-less pages Fetch
+        already judged (R4) are not re-judged here."""
+        if not self.tenant_pins or self.frozen:
+            return
+        root = tenant.landed_on_other_tenant(url, self.tenant_pins, test_bed=self.test_bed)
+        if not root:
+            return
+        self.tenant_denied_total += 1
+        if len(self.tenant_denied) < _MAX_EGRESS_DENIED:
+            self.tenant_denied.append(
+                BlockedRequest(f"tenant:{root}", "GET", "Document", "commit", session_id or "")
+            )
+        logger.warning("cdp.tenant_commit", root=root)
+        self._tenant_violation(root)
 
     def _is_main_frame(self, session_id: str, frame_id: str) -> bool:
         """True when the paused request belongs to the target's main frame (a hidden iframe's
@@ -1152,6 +1347,7 @@ class EngineCdp:
         frame_id, parent = str(frame.get("id") or ""), str(frame.get("parentId") or "")
         url = str(frame.get("url", "")) + str(frame.get("urlFragment") or "")
         self._note_frame(sess.session_id, frame_id, parent, url)  # in-process frame URLs
+        self._tenant_commit(url, sess.session_id)  # every frame: the tenant pin's commit backstop
         # An out-of-process iframe's ROOT frame always has a parentId; its id is the target id.
         # Record its URL (the CAPTCHA guard keys on it); any other child frame is ignored.
         if parent and not (sess.type == "iframe" and frame_id == sess.target_id):
@@ -1200,10 +1396,21 @@ class EngineCdp:
             and is_vendor_host_frame(sess.url, test_bed=self.test_bed)
         )
 
+    def _tenant_patterns(self) -> list[dict[str, str]]:
+        """Fetch patterns of the tenant pin: Documents and writes (``_TENANT_WRITE_TYPES``) under
+        every pinned root. A paused read is continued at once (``_tenant_check``)."""
+        return [
+            {"urlPattern": u, "resourceType": t, "requestStage": "Request"}
+            for t in ("Document", *_TENANT_WRITE_TYPES)
+            for u in tenant.pin_patterns(self.tenant_pins)
+        ]
+
     def _fetch_patterns(self, sess: _Session | None = None) -> list[dict[str, str]]:
         if self.frozen:
             return [{"urlPattern": "*", "requestStage": "Request"}]
         patterns = [{"urlPattern": u, "requestStage": "Request"} for u in self._blocked]
+        if self.tenant_pins and sess is not None:  # the pin's requests under a pinned ATS root
+            patterns += self._tenant_patterns()
         # a CAPTCHA vendor frame keeps only the block patterns: the lock never pauses its traffic
         # (research 1.2: Turnstile must not run under the typed '*' patterns)
         if self.submit_guard.armed and not self._is_vendor_session(sess):

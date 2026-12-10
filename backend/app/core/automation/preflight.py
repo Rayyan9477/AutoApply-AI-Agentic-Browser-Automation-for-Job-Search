@@ -23,6 +23,7 @@ isolation sandbox plus its egress controls.
 from __future__ import annotations
 
 import asyncio
+import html
 import ipaddress
 import re
 from collections.abc import Awaitable, Callable
@@ -35,12 +36,14 @@ import httpx
 import structlog
 
 from app.core.automation.posting_state import says_closed
+from app.core.automation.runtime import tenant
 from app.core.automation.runtime.targets import (
     handoff_capable_ats_host,
     is_ip_host,
     is_test_bed_host,
     normalize_host,
 )
+from app.core.automation.runtime.tenant import TENANT_HOSTS
 
 logger = structlog.get_logger(__name__)
 
@@ -72,6 +75,11 @@ class PreflightResult:
     # Hosts of known ATS vendors linked from the final page (iframe/link/form), at most
     # ``MAX_HANDOFF_HOSTS``; never fetched. Feeds ``resolve_apply_target(handoff_hosts=)``.
     handoff_hosts: tuple[str, ...] = ()
+    # The absolute URLs behind ``handoff_hosts`` (a path-tenant ATS names its tenant there).
+    handoff_urls: tuple[str, ...] = ()
+    # True when the handoff is the single a/href fallback (the page embeds no ATS): a link, maybe
+    # an employee-portal one, not necessarily where the application form lives.
+    handoff_linked: bool = False
 
     @property
     def ok(self) -> bool:
@@ -127,7 +135,11 @@ def _is_unsafe_ip(value: str) -> bool:
 # runs to the end of the text, as it does in a browser. The page is always scanned in a thread.
 _SKIP_ELEMENTS = frozenset({"script", "style", "template", "noscript", "svg"})
 _HEADING_TAGS = frozenset({"title", "h1", "h2", "h3"})
-_LINK_ATTR = {"iframe": "src", "a": "href", "form": "action"}
+_LINK_ATTR = {"iframe": "src", "a": "href", "form": "action", "script": "src"}
+# A ``<script src>`` only counts as an ATS handoff when it is a vendor EMBED LOADER (Greenhouse
+# ``/embed/job_board/js?for=<slug>``): the loader builds the application iframe client-side, so
+# no iframe is in the HTML. Every other script is ignored (a CDN, analytics, the vendor's app JS).
+_EMBED_LOADER_PREFIX = "/embed/"
 _MAX_LINKS = 400
 _MAX_HEADLINE = 2000
 _ASCII_LOWER = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}  # length-preserving lower()
@@ -142,7 +154,8 @@ _UNQUOTED = re.compile(r"[^\s>]*")
 class ScannedPage:
     visible: str  # lower-cased, whitespace-collapsed text outside script/style/head/comments
     headlines: str  # text of <title> and <h1>-<h3>
-    links: tuple[tuple[str, str], ...]  # (tag, raw value) of iframe@src, a@href, form@action only
+    # (tag, raw value) of iframe@src, a@href, form@action and script@src only
+    links: tuple[tuple[str, str], ...]
 
 
 def _parse_open_tag(
@@ -328,46 +341,188 @@ def _wire_host(host: str) -> str:
         return ""
 
 
-def _link_hosts(
+def _link_targets(
     links: tuple[tuple[str, str], ...], base_url: str, *, allow_test_bed: bool, tags: frozenset[str]
-) -> list[str]:
-    found: list[str] = []
+) -> list[tuple[str, str]]:
+    """``(host, absolute url)`` of every handoff-capable ATS link, one entry per distinct URL
+    (hosts repeat when one host carries several tenant URLs; capped at ``MAX_HANDOFF_HOSTS``)."""
+    found: list[tuple[str, str]] = []
     for tag, raw in links:
         if tag not in tags:
             continue
         try:
-            target = urlsplit(urljoin(base_url, raw.strip()))
+            # an attribute value is HTML: ``?token=1&amp;for=acme`` is ``?token=1&for=acme``
+            absolute = urljoin(base_url, html.unescape(raw).strip())
+            target = urlsplit(absolute)
             if target.scheme.lower() not in {"http", "https"}:
                 continue
             host = _wire_host(normalize_host(target.netloc))
         except ValueError:
             continue
-        if not host or is_ip_host(host) or host in found:
+        if tag == "script" and not target.path.startswith(_EMBED_LOADER_PREFIX):
+            continue
+        if not host or is_ip_host(host) or (host, absolute) in found:
             continue
         if is_test_bed_host(host) and not allow_test_bed:
             continue
         if handoff_capable_ats_host(host):
-            found.append(host)
+            found.append((host, absolute))
         if len(found) >= MAX_HANDOFF_HOSTS:
             break
     return found
 
 
+_EMBED_TAGS = frozenset({"iframe", "form", "script"})
+_LINK_TAGS = frozenset({"a"})
+
+
+def _handoffs(
+    links: tuple[tuple[str, str], ...], base_url: str, *, allow_test_bed: bool
+) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+    """``(hosts, urls, linked)`` of the page's ATS handoff.
+
+    Tenant-bearing known-ATS hosts the page EMBEDS (iframe src / form action / an embed-loader
+    script), deduplicated and capped, with their absolute URLs (they carry the tenant of a
+    path-tenant ATS, ``/embed/job_app?for=<slug>``); only when it embeds none, the FIRST linked
+    one (a/href) as a single-host fallback (aggregator and "similar jobs" links must not widen
+    the PII scope), and then ``linked`` is True. Only ever named, never fetched; IP literals and
+    vendor service/footer hosts are skipped; test-bed roots count only on the bed."""
+    found = _link_targets(links, base_url, allow_test_bed=allow_test_bed, tags=_EMBED_TAGS)
+    linked = not found
+    if linked:
+        found = _link_targets(links, base_url, allow_test_bed=allow_test_bed, tags=_LINK_TAGS)[:1]
+    hosts = tuple(dict.fromkeys(host for host, _ in found))
+    return hosts, tuple(url for _, url in found), linked and bool(found)
+
+
 def _handoff_hosts(
     links: tuple[tuple[str, str], ...], base_url: str, *, allow_test_bed: bool
 ) -> tuple[str, ...]:
-    """Tenant-bearing known-ATS hosts the page EMBEDS (iframe src / form action), deduplicated and
-    capped; only when it embeds none, the FIRST linked one (a/href) as a single-host fallback
-    (aggregator and "similar jobs" links must not widen the PII scope). Hosts are only named,
-    never fetched; IP literals and vendor service/footer hosts are skipped; test-bed roots count
-    only on the bed."""
-    embedded = _link_hosts(
-        links, base_url, allow_test_bed=allow_test_bed, tags=frozenset({"iframe", "form"})
+    return _handoffs(links, base_url, allow_test_bed=allow_test_bed)[0]
+
+
+def _handoff_urls(
+    links: tuple[tuple[str, str], ...], base_url: str, *, allow_test_bed: bool
+) -> tuple[str, ...]:
+    return _handoffs(links, base_url, allow_test_bed=allow_test_bed)[1]
+
+
+def _workable_alias(alias: list[str], target: list[str]) -> bool:
+    """``/j/<code>`` redirects to ``/<slug>/j/<code>/`` (same code, nothing else)."""
+    return (
+        len(alias) == 2
+        and alias[0] == "j"
+        and len(target) == 3
+        and target[1] == "j"
+        and target[2] == alias[1]
     )
-    if embedded:
-        return tuple(embedded)
-    linked = _link_hosts(links, base_url, allow_test_bed=allow_test_bed, tags=frozenset({"a"}))
-    return tuple(linked[:1])
+
+
+# Reviewed tenant-less aliases whose tenant the vendor reveals in a server redirect: root -> does
+# the redirect target's path match the alias's (``alias_segments``, ``target_segments``)? Add a root
+# here only after checking the vendor's real redirect (and that it has an extractor + ``ALIAS``).
+ALIAS_SHAPES: dict[str, Callable[[list[str], list[str]], bool]] = {"workable.com": _workable_alias}
+ALIAS_TIMEOUT_S = 5.0  # in all, per lookup
+MAX_ALIAS_LOOKUPS = 3
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+# OFF. A resolved alias PINS its root, and the engine denies an alias request that is not a redirect
+# hop (``tenant.decide`` R3). The careers page's alias iframe or link IS such a first hop, so with
+# the pin the form could never load. Unpinned (the alias stays, the root is dropped from the PII
+# scope) it loads with no PII in scope. Switch on only together with an engine path that admits
+# exactly the resolved alias as a first hop; until then the lookup would only cost requests.
+RESOLVE_HANDOFF_ALIASES = False
+
+
+def _plain_netloc(url: str) -> bool:
+    """No userinfo, no port but the https default (neither the page nor the vendor picks one) and
+    no ``\\`` (a browser reads it as ``/``, urllib does not, so they would disagree on the host)."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port  # raises ValueError on a malformed port
+    except ValueError:
+        return False
+    return "@" not in parts.netloc and "\\" not in url and port in (None, 443)
+
+
+async def _resolve_alias(
+    alias_url: str,
+    http: httpx.AsyncClient,
+    resolve: Resolver,
+    pins: dict[str, list[str]],
+) -> str | None:
+    """The tenant URL a reviewed vendor alias redirects to, or None (fail closed).
+
+    ONE GET, redirects never followed, at most ``ALIAS_TIMEOUT_S`` in all, body never read, no
+    cookies and no applicant data; the same https / IP-literal / SSRF-address / pinned-connection
+    rules as the preflight hop. The alias and the ``Location`` must have a plain netloc
+    (``_plain_netloc``). Accepted only when the ``Location`` stays on a tenant host of the SAME
+    reviewed root over https, names a valid tenant key and matches the root's reviewed alias
+    shape."""
+    root = tenant.alias_root(alias_url)
+    shape = ALIAS_SHAPES.get(root or "")
+    alias_segs = tenant.path_segments(alias_url)
+    if root is None or shape is None or alias_segs is None or not _plain_netloc(alias_url):
+        return None
+    prepared = _prepare(alias_url, False)
+    if isinstance(prepared, PreflightResult):
+        return None
+    request_url, _host, wire_host = prepared
+    try:
+        addresses = await resolve(wire_host)
+    except (UnicodeError, ValueError, OSError):
+        return None
+    if not addresses or any(_is_unsafe_ip(a) for a in addresses):
+        return None
+    pins[wire_host.lower()] = list(addresses)
+    try:
+        request = http.build_request("GET", request_url, timeout=ALIAS_TIMEOUT_S)
+        request.headers.pop("cookie", None)
+        async with asyncio.timeout(ALIAS_TIMEOUT_S):  # in all: per-phase timeouts add up
+            response = await http.send(request, stream=True, follow_redirects=False, auth=None)
+    except (httpx.HTTPError, httpx.InvalidURL, TimeoutError):
+        return None
+    try:
+        location = response.headers.get("location")
+        if response.status_code not in _REDIRECT_STATUSES or not location:
+            return None
+    finally:
+        await response.aclose()
+    try:
+        target = urljoin(request_url, location.strip())
+        parts = urlsplit(target)
+    except ValueError:
+        return None
+    segs = tenant.path_segments(target)
+    if (
+        parts.scheme.lower() != "https"
+        or not _plain_netloc(target)
+        or segs is None
+        or tenant.url_host(target) not in TENANT_HOSTS.get(root, ())
+    ):
+        return None
+    ref = tenant.tenant_ref(target)  # a valid tenant key of the reviewed root, else None
+    if ref is None or ref.root != root or not shape(alias_segs, segs):
+        return None
+    return target
+
+
+async def _resolve_alias_handoffs(
+    urls: tuple[str, ...],
+    http: httpx.AsyncClient,
+    resolve: Resolver,
+    pins: dict[str, list[str]],
+) -> tuple[str, ...]:
+    """``urls`` with each reviewed alias replaced by the tenant URL it resolved to (at most
+    ``MAX_ALIAS_LOOKUPS`` lookups; an alias that does not resolve stays as it was)."""
+    out: list[str] = []
+    lookups = 0
+    for url in urls:
+        resolved = None
+        if lookups < MAX_ALIAS_LOOKUPS and tenant.alias_root(url) in ALIAS_SHAPES:
+            lookups += 1
+            resolved = await _resolve_alias(url, http, resolve, pins)
+        out.append(resolved or url)
+    return tuple(dict.fromkeys(out))
 
 
 async def _read_text(response: httpx.Response) -> str:
@@ -526,10 +681,18 @@ async def run_preflight(
                             return PreflightResult(
                                 "posting_closed", request_url, host, hop, status, "posting closed"
                             )
-                        handoff = _handoff_hosts(
+                        handoff, urls, linked = _handoffs(
                             page.links, request_url, allow_test_bed=allow_test_bed
                         )
-                        return replace(final, handoff_hosts=handoff)
+                        if RESOLVE_HANDOFF_ALIASES:  # off: see its comment
+                            # at most MAX_ALIAS_LOOKUPS more bounded requests, one per alias
+                            urls = await _resolve_alias_handoffs(urls, http, resolve, pins)
+                        return replace(
+                            final,
+                            handoff_hosts=handoff,
+                            handoff_urls=urls,
+                            handoff_linked=linked,
+                        )
                     return final
             except httpx.InvalidURL:
                 return PreflightResult("invalid_url", reason="malformed URL")
