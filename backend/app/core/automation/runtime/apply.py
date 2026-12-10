@@ -72,6 +72,7 @@ from app.core.automation.runtime.isolation import (
 from app.core.automation.runtime.targets import (
     ApplyTarget,
     ensure_live_apply_allowed,
+    ensure_tenant_scoped,
     resolve_apply_target,
 )
 from app.core.automation.runtime.usage import CostLedger, record_agent_usage
@@ -590,8 +591,16 @@ async def run_apply(
         return _preflight_failure(
             target.platform, pre.failure_code or "URL_BLOCKED", pre.reason, transient=transient
         )
-    target = resolve_apply_target(job, final_host=pre.final_host, handoff_hosts=pre.handoff_hosts)
+    target = resolve_apply_target(
+        job,
+        final_host=pre.final_host,
+        handoff_hosts=pre.handoff_hosts,
+        final_url=pre.final_url,  # where the browser starts: the tenant pin of a path-tenant ATS
+        handoff_urls=pre.handoff_urls,
+        handoff_linked=pre.handoff_linked,
+    )
     ensure_live_apply_allowed(target)  # an aggregator that redirects to a board is refused too
+    ensure_tenant_scoped(target)  # no employer could be pinned: no PII scope at all
     platform = target.platform
 
     inputs = await load_applicant_inputs(db, user_id)
@@ -605,7 +614,8 @@ async def run_apply(
         inputs.pii,
         target.allowed_domains,
         account=prep,
-        pii_domains=target.pii_domains or None,
+        # always the computed scope: an EMPTY one means PII nowhere, never every allowed domain
+        pii_domains=target.pii_domains,
     )
     selection = await select_skills(db, user_id, ats_family=target.ats_family, host=target.job_host)
     cover_key = app.cover_letter_path
@@ -644,6 +654,7 @@ async def run_apply(
             ats_family=family,
             skill_domain=target.skill_domain,
             allowed_domains=tuple(target.allowed_domains),
+            tenant_pins=target.tenant_pins,
             resume_path=resume_path,
             cover_letter_path=cover_path,
             answer_sheet=inputs.answer_sheet,

@@ -2,6 +2,7 @@
 # Generated 2026-12-08 by Lane A0:
 #   uv pip compile pyproject.toml --extra dev --extra postgres --extra aws --python-version 3.11 --universal \
 #       -c <tested baseline pins: fastapi 0.128.0, sqlalchemy 2.0.42, pytest 8.3.3, weasyprint 66.0, spacy 3.7.2, ...>
+# Updated 2026-12-10 (FastAPI/Starlette CVE lane): anyio, fastapi, jinja2, python-multipart, sentry-sdk, starlette; resolution verified.
 # Cross-platform: ONE universal resolution. Entries with an environment marker (e.g. colorama /
 # pywin32 on win32, uvloop off win32) apply per platform; the same pins resolve on win32 and
 # x86_64-manylinux_2_28 (checked with uv pip compile --python-platform for both).
@@ -46,9 +47,10 @@ anthropic==2.18.0
     # via pydantic-ai-slim
 antlr4-python3-runtime==4.13.2
     # via moto
-anyio==4.10.0
+anyio==4.16.0
     # via
     #   -c D:/tmp/a0/baseline.txt
+    #   autoapply-backend (pyproject.toml)
     #   anthropic
     #   google-genai
     #   httpx
@@ -182,7 +184,7 @@ fakeredis==2.36.1
     # via
     #   -c D:/tmp/a0/baseline.txt
     #   autoapply-backend (pyproject.toml)
-fastapi==0.128.0
+fastapi==0.166.0
     # via
     #   -c D:/tmp/a0/baseline.txt
     #   autoapply-backend (pyproject.toml)
@@ -280,7 +282,7 @@ iniconfig==2.3.1
     # via pytest
 itsdangerous==2.2.0
     # via flask
-jinja2==3.1.5
+jinja2==3.1.6
     # via
     #   -c D:/tmp/a0/baseline.txt
     #   autoapply-backend (pyproject.toml)
@@ -520,7 +522,7 @@ python-dotenv==1.2.4
     #   litellm
     #   pydantic-settings
     #   uvicorn
-python-multipart==0.0.20
+python-multipart==0.0.34
     # via
     #   -c D:/tmp/a0/baseline.txt
     #   autoapply-backend (pyproject.toml)
@@ -582,7 +584,7 @@ ruff==0.6.9
     #   autoapply-backend (pyproject.toml)
 s3transfer==0.19.3
     # via boto3
-sentry-sdk==2.34.1
+sentry-sdk==2.78.0
     # via
     #   -c D:/tmp/a0/baseline.txt
     #   autoapply-backend (pyproject.toml)
@@ -629,7 +631,7 @@ srsly==2.5.6
     #   weasel
 sse-starlette==3.7.1
     # via mcp
-starlette==0.50.0
+starlette==1.10.0
     # via
     #   autoapply-backend (pyproject.toml)
     #   fastapi

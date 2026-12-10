@@ -11,7 +11,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up  # Dev mode wi
 - **Frontend:** React 18 + Vite + TypeScript (custom design-token UI using CSS variables in `frontend/src/styles/theme.css` + inline styles; zero external component libraries like Tailwind/MUI) at `frontend/src/`
 - **AI Engine:** AWS Bedrock via LiteLLM (`bedrock/us.anthropic.claude-sonnet-4-6`), Bedrock Mantle OpenAI-compatible endpoint, and fallback chain (`bedrock/google.gemma-3-27b-it`)
 - **Queue & Real-Time:** Redis for Arq worker jobs, WebSocket pub/sub event bus (`ws:user:{id}`), and CAPTCHA/2FA intervention rendezvous (`intervene:{application_id}`)
-- **Database:** PostgreSQL 16 on RDS in the AWS deployment (Neon was the earlier portable target) or SQLite (dev/test); Alembic head `0012` (single linear chain)
+- **Database:** PostgreSQL 16 on RDS in the AWS deployment (Neon was the earlier portable target) or SQLite (dev/test); Alembic head `0013` (single linear chain)
 - **Storage:** Pluggable async storage (`local` disk or `s3`: AWS S3 with SSE-KMS, or Cloudflare R2) with strict tenant prefixing
 - **Infra:** AWS CDK (TypeScript) app in `infra/` (ECS Fargate api + worker behind CloudFront/VPC origin/internal ALB, RDS, ElastiCache Valkey, S3, SES, Secrets Manager/KMS, WAF); manual deploy scripts in `infra/scripts`, no CI/CD. See `docs/DEPLOY_AWS.md` and `docs/ENV_REFERENCE.md`
 - **v1 posture:** invite-only (`REGISTRATION_MODE`) AI job-search copilot. Exa-only search, `BROWSER__LIVE_APPLY=false`, board search and session import disabled server-side (`FEATURES__*`), manual apply flow
@@ -34,7 +34,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up  # Dev mode wi
   - `secrets/` — Envelope encryption providers (Fernet, KMS) and credential store
   - `storage/` — Isolated storage engine (Local disk, S3 / Cloudflare R2)
 - `backend/app/db/` — Sessions, Redis pool, and ambient `do_orm_execute` tenant filtering
-- `backend/app/models/` — 19 SQLAlchemy models (tables) (`TenantMixin` for row-level isolation)
+- `backend/app/models/` — 20 SQLAlchemy models (tables) (`TenantMixin` for row-level isolation)
 - `backend/app/schemas/` — Pydantic request/response schemas
 - `backend/app/services/` — Business logic orchestration
 - `backend/app/workers/` — Arq background workers (`tasks.py`; crons include the reaper, `purge_deleted_accounts` and the daily `purge_retention`)

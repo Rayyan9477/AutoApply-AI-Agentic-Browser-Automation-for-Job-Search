@@ -58,10 +58,27 @@ def _bucket_ip(ip: str) -> str:
     return ip
 
 
+def _route_template(request: Request) -> str:
+    """Full route template incl. router prefixes, e.g. ``/api/v1/auth/login``.
+
+    FastAPI >= 0.137 keeps included routers as a tree: ``scope["route"]`` is the un-prefixed
+    original route, so keying on it would merge same-named routes across routers. The prefixed
+    template is in FastAPI's internal ``scope["fastapi"]["effective_route_context"]`` (Sentry reads
+    the same key); tests/unit/test_ratelimit_key.py pins this against a real router tree.
+    """
+    fastapi_scope = request.scope.get("fastapi")
+    ctx = fastapi_scope.get("effective_route_context") if isinstance(fastapi_scope, dict) else None
+    for candidate in (ctx, request.scope.get("route")):
+        path = getattr(candidate, "path_format", None)
+        if isinstance(path, str) and path:
+            return path
+    return request.url.path
+
+
 def rate_limit(
     limit: int, window: int, *, per_user: bool = False
 ) -> Callable[[Request], Awaitable[None]]:
-    """Build a dependency that throttles by resolved client IP + route path.
+    """Build a dependency that throttles by resolved client IP + full route template.
 
     ``per_user`` adds the verified bearer subject to the key. Leave it off for anonymous
     routes (auth endpoints): otherwise an attacker attaches tokens from several own accounts
@@ -72,8 +89,7 @@ def rate_limit(
         client = _bucket_ip(request.client.host) if request.client else "unknown"
         user = _user_id(request) if per_user else None
         who = f"{client}:{user}" if user else client
-        route = request.scope.get("route")
-        path = getattr(route, "path_format", None) or request.url.path
+        path = _route_template(request)
         await _limiter.check(f"{who}:{path}", limit=limit, window=window)
 
     return _dependency
@@ -93,8 +109,7 @@ def rate_limit_user(limit: int, window: int) -> Callable[..., Awaitable[None]]:
     from app.models.user import User
 
     async def _dependency(request: Request, user: User = Depends(get_current_user)) -> None:
-        route = request.scope.get("route")
-        path = getattr(route, "path_format", None) or request.url.path
+        path = _route_template(request)
         await _limiter.check(f"user:{user.id}:{path}", limit=limit, window=window)
 
     return _dependency
