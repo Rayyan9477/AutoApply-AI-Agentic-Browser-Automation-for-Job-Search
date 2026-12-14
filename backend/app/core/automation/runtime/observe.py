@@ -1,28 +1,138 @@
-"""Observe a browser-use apply run: per-step progress + post-run trajectory/signals.
+"""Observe a browser-use apply run: live step progress + post-run trajectory/signals.
 
-All history access is DUCK-TYPED (no ``browser_use`` import) so this module is import-safe
-in CI and the pure extractors can be unit-tested with a fake history. ``make_step_observer``
-returns the async ``on_step_end(agent)`` hook passed to ``Agent.run(on_step_end=...)``.
+browser-use 1.x (the engine path): there are no step hooks, so live progress comes from a
+``logging.Handler`` on ``logging.getLogger("browser_use")`` that parses the per-cell INFO line
+``step N: <first line of the Python cell>`` (``StepLogHandler`` / ``step_logging``), and the
+post-run trajectory is read from ``result.messages`` (``trajectory_from_messages``).
 
-The two extractors map a browser-use ``AgentHistoryList`` onto (1) the ``signals`` dict the
-harness ``diagnose()`` consumes and (2) the ``record_trajectory(**kwargs)`` fields.
+The ``extract_run_signals`` / ``extract_trajectory`` / ``make_step_observer`` trio below is the
+0.x ``AgentHistoryList`` path, DUCK-TYPED (no ``browser_use`` import) and kept only until the
+pipeline lane (``runtime/apply.py``) moves to the engine contract.
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import logging
+import re
+import threading
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import structlog
 
-from app.api.websocket.bus import publish_progress
-from app.observability.metrics import browser_actions_total
-
 logger = structlog.get_logger(__name__)
+
+
+def __getattr__(name: str) -> Any:  # PEP 562: keep ``observe.browser_actions_total`` resolvable
+    if name == "browser_actions_total":
+        from app.observability.metrics import browser_actions_total
+
+        return browser_actions_total
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _MAX_STEPS_STORED = 100
 _MAX_SCREENSHOTS = 20
 _LOOP_REPEAT = 3  # N identical trailing urls/actions ⇒ the agent is looping
+
+
+_STEP_LINE = re.compile(r"^step (\d+):\s*(.*)$", re.DOTALL)
+_MAX_DETAIL = 160
+StepCallback = Callable[[int, str], None]
+
+
+def parse_step_line(message: str) -> tuple[int, str] | None:
+    """``"step 3: await click(...) -> Error"`` -> ``(3, "await click(...) -> Error")``."""
+    match = _STEP_LINE.match(message.strip())
+    if match is None:
+        return None
+    detail = match.group(2).strip().splitlines()[0] if match.group(2).strip() else ""
+    return int(match.group(1)), detail[:_MAX_DETAIL]
+
+
+# Identifies the run whose task context is currently executing. The ``browser_use`` logger is
+# process-global, so in inprocess isolation (tests, eval runner, Windows dev) concurrent runs'
+# handlers all see every run's lines; each handler therefore only accepts records emitted from
+# a context carrying its own token (asyncio tasks inherit the context they were created in).
+_CURRENT_RUN: ContextVar[object | None] = ContextVar("aa_current_step_run", default=None)
+_level_lock = threading.Lock()
+_active_runs = 0
+_saved_level = logging.NOTSET
+
+
+class StepLogHandler(logging.Handler):
+    """Turn browser-use's per-cell INFO line into ``callback(step, detail)`` (never raises)."""
+
+    def __init__(self, callback: StepCallback, token: object | None = None) -> None:
+        super().__init__(level=logging.INFO)
+        self._callback = callback
+        self._token = token
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            if self._token is not None and _CURRENT_RUN.get() is not self._token:
+                return  # another run's line
+            parsed = parse_step_line(record.getMessage())
+            if parsed is not None:
+                self._callback(*parsed)
+        except Exception:  # an observer must never abort the agent run
+            logger.debug("observe.step_log_failed")
+
+
+@contextmanager
+def step_logging(callback: StepCallback) -> Iterator[StepLogHandler]:
+    """Attach a run-scoped ``StepLogHandler`` to the ``browser_use`` logger for a run."""
+    global _active_runs, _saved_level
+    target = logging.getLogger("browser_use")
+    token = object()
+    handler = StepLogHandler(callback, token)
+    context_token = _CURRENT_RUN.set(token)
+    with _level_lock:
+        if _active_runs == 0:
+            _saved_level = target.level
+        _active_runs += 1
+        target.addHandler(handler)
+        if target.getEffectiveLevel() > logging.INFO:
+            target.setLevel(logging.INFO)  # the step line is INFO
+    try:
+        yield handler
+    finally:
+        with _level_lock:
+            target.removeHandler(handler)
+            _active_runs -= 1
+            if _active_runs == 0:  # only the last run out restores the level
+                target.setLevel(_saved_level)
+        _CURRENT_RUN.reset(context_token)
+
+
+def trajectory_from_messages(messages: Sequence[Any]) -> list[dict[str, Any]]:
+    """One row per ``python`` tool call in ``result.messages`` (duck-typed; already redacted).
+
+    Rows: ``{"n", "action", "code_first_line", "url": None}``; the model-written code itself is
+    NOT stored (it may echo page data); distillation reads the artifact file instead.
+    """
+    steps: list[dict[str, Any]] = []
+    for message in messages:
+        for part in getattr(message, "parts", None) or []:
+            if getattr(part, "part_kind", None) != "tool-call":
+                continue
+            name = str(getattr(part, "tool_name", ""))
+            args = getattr(part, "args", None)
+            code = args.get("code") if isinstance(args, dict) else None
+            first = next((x for x in str(code or "").splitlines() if x.strip()), "")
+            steps.append(
+                {
+                    "n": len(steps) + 1,
+                    "action": name,
+                    "code_first_line": first[:_MAX_DETAIL],
+                    "url": None,
+                }
+            )
+            if len(steps) >= _MAX_STEPS_STORED:
+                return steps
+    return steps
 
 
 def _call(history: Any, name: str, default: Any) -> Any:
@@ -150,9 +260,7 @@ def extract_run_signals(history: Any) -> dict[str, Any]:
     # per-step structure is available.
     steps = _build_steps(history)
     step_keys = (
-        [f"{s.get('url')}|{s.get('action')}|{s.get('next_goal')}" for s in steps]
-        if steps
-        else urls
+        [f"{s.get('url')}|{s.get('action')}|{s.get('next_goal')}" for s in steps] if steps else urls
     )
 
     joined = " ".join(errors).lower()
@@ -192,13 +300,16 @@ def extract_trajectory(history: Any) -> dict[str, Any]:
 StepHook = Callable[[Any], Awaitable[None]]
 
 
-def make_step_observer(
-    redis: Any, user_id: str, application_id: str, platform: str
-) -> StepHook:
+def make_step_observer(redis: Any, user_id: str, application_id: str, platform: str) -> StepHook:
     """Return an async ``on_step_end(agent)`` hook: emit a browser-action metric + WS progress."""
 
     async def on_step_end(agent: Any) -> None:
         try:
+            # Heavy (redis / prometheus) imports stay out of module load: the isolated child
+            # imports this module but never runs the parent-side step observer.
+            from app.api.websocket.bus import publish_progress
+            from app.observability.metrics import browser_actions_total
+
             history = getattr(agent, "history", None)
             actions = _current_step_actions(history) if history is not None else []
             if not actions:

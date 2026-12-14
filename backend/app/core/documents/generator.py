@@ -8,6 +8,7 @@ to PDF + DOCX formats.
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,31 @@ class GeneratedDocument(BaseModel):
     template: str
     pdf_path: str | None = None
     docx_path: str | None = None
+
+
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*)$")
+_RULE_RE = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,}|={3,})\s*$")
+_EMPHASIS_RE = re.compile(r"(\*\*|__)(.+?)\1|(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])")
+
+
+def clean_letter_text(text: str) -> str:
+    """Strip markdown the LLM sometimes emits so the letter renders as clean prose.
+
+    Drops title headings ("# Cover Letter ..."), horizontal rules and code fences, unwraps other
+    headings and bold/italic markers, and collapses runs of blank lines.
+    """
+    out: list[str] = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if line.strip().startswith("```") or _RULE_RE.match(line):
+            continue
+        heading = _HEADING_RE.match(line)
+        if heading:
+            title = heading.group(1).strip()
+            if "cover letter" in title.lower():
+                continue
+            line = title
+        out.append(_EMPHASIS_RE.sub(lambda m: m.group(2) or m.group(3), line).rstrip())
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
 class DocumentGenerator:
@@ -340,7 +366,7 @@ class DocumentGenerator:
             prompt=prompt,
             purpose="cover_letter",
         )
-        return response.content
+        return clean_letter_text(response.content)
 
     @staticmethod
     def _fallback_cover_letter(job_description: str) -> str:
