@@ -1,6 +1,6 @@
 # AutoApply AI — System Architecture v2.0
 
-Last reviewed: 2026-12-09
+Last reviewed: 2026-12-10
 
 AutoApply AI is a full-stack, multi-tenant platform for the job search lifecycle: Exa-based job discovery, ATS compatibility scoring, LLM tailoring of resumes and cover letters, an application pipeline with a manual apply flow, and a self-evolving evaluation harness. A `browser-use` 1.0.11 live-apply engine with A2 process isolation is built (authoritative reference: [docs/BROWSER_AUTOMATION.md](docs/BROWSER_AUTOMATION.md)) and wired to a dedicated browser worker queue (`arq:browser`), but live apply remains **off in v1** (`BROWSER__LIVE_APPLY=false`) until the A2+G isolation deployment gate passes. Board search and platform-session import are also disabled server-side (`FEATURES__BOARD_SEARCH`, `FEATURES__SESSION_IMPORT`). The v1 product is an invite-only (`REGISTRATION_MODE=invite`) AI job-search copilot whose deployment target is AWS (CDK app in `infra/`, section 9).
 
@@ -321,7 +321,7 @@ Located in `backend/app/core/llm/`:
 - **Dependency Version Caps (`backend/pyproject.toml`):**
   - `litellm>=1.80.17,<1.81`: `>=1.80.17` fixes a Python 3.11 shutdown hang; `<1.81` is required because `1.81+` returns `(0.0, 0.0)` for unmapped models instead of raising, which would bypass the fallback price table in `runtime/usage.py`.
   - `spacy>=3.7.0,<3.8`: spaCy 3.8 + `en_core_web_sm` 3.8 tags `"Easy Apply"` as `PERSON`, causing false-positive PII blocks during skill distillation.
-  - `fastapi>=0.128.0,<0.129` and `starlette>=0.49.1,<0.51`: pins Starlette 0.x until the separate FastAPI 0.165 upgrade lane.
+  - `fastapi>=0.166.0,<0.167` and `starlette>=1.10.0,<2` (constraints pins `0.166.0` and `1.10.0`): keeps the FastAPI minor capped because `0.x` ships breaking changes in minor releases and `app/core/ratelimit.py` reads FastAPI's internal `effective_route_context` for prefixed route templates; paired with security/compatibility floors `python-multipart>=0.0.31` (`0.0.34`), `anyio>=4.14.2,<5` (`4.16.0`), `jinja2>=3.1.6` (`3.1.6`), and `sentry-sdk>=2.63.0,<3` (`2.78.0`).
 
 ### 5.4 Live-Apply Engine & Process Isolation
 Authoritative reference: [docs/BROWSER_AUTOMATION.md](docs/BROWSER_AUTOMATION.md). This section summarizes the architecture and boundaries without duplicating that document.
@@ -682,6 +682,6 @@ Before the AWS target, the repository documented a Docker Compose stack (API and
 ### Open Work & Deferred Items
 1. **Lane G (Live-Apply Deployment Gate):** Build the Chromium-enabled `browser-worker` container image, deploy the ECS browser-worker service, configure egress security groups and Redis AUTH/TLS for the browser worker, and run the Linux/root UID-isolation test suite (`@pytest.mark.linux` / `linux_root`). `BROWSER__LIVE_APPLY` remains `false` until both A2 (built) and Lane G pass.
 2. **Live-Apply Hardening Residuals:** Production per-ATS egress allowlist and production WebRTC policy (pending owner), path-tenant ATS residual gaps (Workable `/j/` alias handoffs, unknown multi-tenant vendors, eval-runner preflight stand-ins, and unrun `path_tenant_trap` live eval), `SubmitGuard` D3 oracle residuals and strict xfails (`R4-C`, `R4-D`), and a dedicated `diagnose.py` failure class for `password_violation` (see [docs/BROWSER_AUTOMATION.md](docs/BROWSER_AUTOMATION.md) section 9).
-3. **Dependency Maintenance:** FastAPI 0.165 / Starlette 1.x upgrade lane.
+3. **Container Dependency Pinning:** `docker/Dockerfile`, `docker/Dockerfile.api`, `docker/Dockerfile.worker`, and `docker/Dockerfile.backend` install with `-c constraints.txt` (`backend/constraints.txt`, the tested dependency set; guarded by `backend/tests/unit/test_docker_artifacts.py`, not yet built locally).
 4. **Owner-Side v1 Launch Items:** Production domain, SES production access, Exa API key, legal text, and deployment go-ahead.
 5. **Deferred:** Billing (Stripe), job-board search (`FEATURES__BOARD_SEARCH`), and browser session import (`FEATURES__SESSION_IMPORT`).

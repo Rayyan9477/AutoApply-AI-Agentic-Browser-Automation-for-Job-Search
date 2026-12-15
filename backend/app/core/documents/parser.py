@@ -7,6 +7,9 @@ from pathlib import Path
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.config.settings import get_settings
+from app.core import doc_extract
+from app.core.documents.sandbox import ResumeParseError, extract_isolated
 from app.core.exceptions import ParseError
 
 logger = structlog.get_logger(__name__)
@@ -132,17 +135,23 @@ class DocumentParser:
             )
 
         logger.info("parsing_document", file_path=str(path), format=suffix)
-        loop = asyncio.get_running_loop()
-
         try:
-            if suffix == ".pdf":
-                raw_text = await loop.run_in_executor(None, self._parse_pdf_sync, path)
+            if get_settings().parser.isolation == "process":
+                raw_text = await extract_isolated(str(path), suffix)
             else:
-                raw_text = await loop.run_in_executor(None, self._parse_docx_sync, path)
-        except ParseError:
+                raw_text = await self._parse_inline(path, suffix)
+        except ResumeParseError:
             raise
+        except ParseError as exc:
+            # Messages built with a file path are internal (logged); sandbox rejections
+            # carry no path and are already user-safe.
+            logger.info("document_parse_rejected", format=suffix, reason=exc.message)
+            if exc.message.startswith("Failed to parse '"):
+                raise ResumeParseError() from exc
+            raise ResumeParseError(exc.message) from exc
         except Exception as exc:
-            raise ParseError(str(path), str(exc)) from exc
+            logger.warning("document_parse_failed", format=suffix, reason=str(exc)[:300])
+            raise ResumeParseError() from exc
 
         sections = self._extract_sections(raw_text)
         contact_info = self._extract_contact_info(raw_text)
@@ -166,56 +175,39 @@ class DocumentParser:
         )
         return result
 
+    async def _parse_inline(self, path: Path, suffix: str) -> str:
+        """In-process parse (``PARSER__ISOLATION=inline``) with the same pre-checks."""
+        if suffix == ".pdf":
+            return await asyncio.to_thread(self._parse_pdf_sync, path)
+        limits = get_settings().parser
+        await asyncio.to_thread(
+            doc_extract.precheck_docx,
+            str(path),
+            doc_extract.Limits(
+                limits.max_pages, limits.max_uncompressed_bytes, limits.max_zip_members
+            ),
+        )
+        return await asyncio.to_thread(self._parse_docx_sync, path)
+
     def _parse_pdf_sync(self, file_path: Path) -> str:
-        """Synchronous PDF parsing with pypdf.
-
-        Args:
-            file_path: Path to the PDF file.
-
-        Returns:
-            Extracted plain text from all pages.
-        """
+        """Synchronous PDF parsing with pypdf (page cap enforced before extraction)."""
         try:
-            from pypdf import PdfReader
+            return doc_extract.extract_pdf_text(str(file_path), get_settings().parser.max_pages)
+        except ParseError:
+            raise
         except ImportError as exc:
             raise ParseError(str(file_path), "pypdf is required for PDF parsing") from exc
-
-        try:
-            reader = PdfReader(str(file_path))
-            pages: list[str] = []
-            for page in reader.pages:
-                text = page.extract_text()
-                if text:
-                    pages.append(text)
         except Exception as exc:
-            if isinstance(exc, ParseError):
-                raise
             raise ParseError(str(file_path), f"Failed to read PDF: {exc}") from exc
 
-        if not pages:
-            raise ParseError(str(file_path), "No text content found in PDF")
-        return "\n".join(pages)
-
     def _parse_docx_sync(self, file_path: Path) -> str:
-        """Synchronous DOCX parsing with python-docx.
-
-        Args:
-            file_path: Path to the DOCX file.
-
-        Returns:
-            Extracted plain text from all paragraphs.
-        """
+        """Synchronous DOCX parsing with python-docx (see ``precheck_docx`` for bomb checks)."""
         try:
-            from docx import Document
+            return doc_extract.extract_docx_text(str(file_path))
+        except ParseError:
+            raise
         except ImportError as exc:
             raise ParseError(str(file_path), "python-docx is required for DOCX parsing") from exc
-
-        doc = Document(str(file_path))
-        paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-
-        if not paragraphs:
-            raise ParseError(str(file_path), "No text content found in DOCX")
-        return "\n".join(paragraphs)
 
     def _extract_sections(self, text: str) -> dict[str, str]:
         """Extract resume sections (delegates to module-level :func:`extract_sections`)."""

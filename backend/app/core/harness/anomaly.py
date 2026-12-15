@@ -16,8 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.application import Application
 from app.models.base import to_naive_utc
-from app.models.enums import ApplicationStatus
-from app.models.harness import SystemIssue
+from app.models.enums import ApplicationStatus, RunVerdictResult
+from app.models.harness import RunTrajectory, RunVerdict, SystemIssue
 
 logger = structlog.get_logger(__name__)
 
@@ -26,6 +26,17 @@ FAILED_RATE_THRESHOLD = 0.5
 QUEUE_DEPTH_THRESHOLD = 100
 RECENT_WINDOW_HOURS = 6  # only count applications from the recent window (not all-time)
 _ARQ_QUEUE = "arq:queue"
+SPIKE_SHARE = 0.5  # one failure class >= 50% of a family's recent runs (with >= MIN_SAMPLE runs)
+COST_OUTLIER_USD = 2.5  # the largest per-run cap (wizards); anything above blew its budget
+FALSE_APPLIED_WINDOW_HOURS = 24  # rare and serious: look back further than the volume rules
+_SPIKE_PREFIX = "failure_spike:"
+_STATIC_RULES = (
+    "apply_failure_rate",
+    "false_applied_disagreement",
+    "cost_outlier",
+    "prompt_injection",
+)
+INJECTION_WINDOW_HOURS = 24
 
 
 def _issue(
@@ -133,9 +144,189 @@ async def detect_anomalies(
                 )
             )
 
-    if issues:
+    # 3-5. Live-apply harness rules (global; tenant filter bypassed).
+    issues.extend(await _false_applied(db, now=now, naive_now=naive_now))
+    issues.extend(await _failure_spikes(db, now=now, window_start=window_start))
+    issues.extend(await _cost_outliers(db, now=now, window_start=window_start))
+    issues.extend(await _injection_flags(db, now=now, naive_now=naive_now))
+
+    # Auto-resolve: an open issue whose condition no longer holds closes itself. The queue rule
+    # is only judged when a Redis handle was supplied (otherwise its state is unknown).
+    raised = {i.category for i in issues}
+    resolvable = list(_STATIC_RULES) + (["queue_depth"] if redis is not None else [])
+    resolved = await _auto_resolve(db, raised, resolvable)
+
+    if issues or resolved:
         await db.commit()
         for issue in issues:
             await db.refresh(issue)
-        logger.info("anomaly.detected", count=len(issues))
+        logger.info("anomaly.detected", count=len(issues), resolved=resolved)
     return issues
+
+
+async def _false_applied(
+    db: AsyncSession, *, now: datetime, naive_now: datetime
+) -> list[SystemIssue]:
+    """The engine reported ``submitted_confirmed`` but the harness verdict says it was not."""
+    since = naive_now - timedelta(hours=FALSE_APPLIED_WINDOW_HOURS)
+    rows = (
+        (
+            await db.execute(
+                select(RunTrajectory.id)
+                .join(RunVerdict, RunVerdict.run_id == RunTrajectory.id)
+                .where(
+                    RunTrajectory.outcome == "submitted_confirmed",
+                    RunVerdict.verdict != RunVerdictResult.SUCCESS,
+                    RunVerdict.created_at >= since,
+                )
+                .execution_options(skip_tenant_filter=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not rows:
+        return []
+    return [
+        await _upsert_issue(
+            db,
+            category="false_applied_disagreement",
+            severity="critical",
+            signals={
+                "count": len(rows),
+                "run_ids": list(rows)[:10],
+                "window_hours": FALSE_APPLIED_WINDOW_HOURS,
+            },
+            diagnosis=f"{len(rows)} run(s) reported confirmed but the harness verdict disagrees",
+            now=now,
+        )
+    ]
+
+
+def _injection_flagged(signals: Any) -> bool:
+    if not isinstance(signals, dict):
+        return False
+    judgement = signals.get("judgement")
+    return bool(signals.get("prompt_injection")) or (
+        isinstance(judgement, dict) and bool(judgement.get("prompt_injection_detected"))
+    )
+
+
+async def _injection_flags(
+    db: AsyncSession, *, now: datetime, naive_now: datetime
+) -> list[SystemIssue]:
+    """A page tried to steer the agent (judge flagged prompt injection): surface it to the admin."""
+    since = naive_now - timedelta(hours=INJECTION_WINDOW_HOURS)
+    rows = (
+        await db.execute(
+            select(RunTrajectory.id, RunTrajectory.signals)
+            .where(RunTrajectory.created_at >= since, RunTrajectory.signals.isnot(None))
+            .order_by(RunTrajectory.created_at.desc())
+            .limit(2000)
+            .execution_options(skip_tenant_filter=True)
+        )
+    ).all()
+    run_ids = [r[0] for r in rows if _injection_flagged(r[1])]
+    if not run_ids:
+        return []
+    return [
+        await _upsert_issue(
+            db,
+            category="prompt_injection",
+            severity="critical",
+            signals={
+                "count": len(run_ids),
+                "run_ids": run_ids[:10],
+                "window_hours": INJECTION_WINDOW_HOURS,
+            },
+            diagnosis=f"{len(run_ids)} run(s) hit a page that tried to steer the agent",
+            now=now,
+        )
+    ]
+
+
+async def _failure_spikes(
+    db: AsyncSession, *, now: datetime, window_start: datetime
+) -> list[SystemIssue]:
+    """One failure class dominating an ATS family's recent runs (a recipe or site regression)."""
+    rows = (
+        await db.execute(
+            select(RunTrajectory.ats_family, RunTrajectory.failure_class, func.count())
+            .where(RunTrajectory.created_at >= window_start, RunTrajectory.ats_family.isnot(None))
+            .group_by(RunTrajectory.ats_family, RunTrajectory.failure_class)
+            .execution_options(skip_tenant_filter=True)
+        )
+    ).all()
+    totals: dict[str, int] = {}
+    for family, _, count in rows:
+        totals[family] = totals.get(family, 0) + count
+    out: list[SystemIssue] = []
+    for family, fclass, count in rows:
+        total = totals[family]
+        if fclass is None or total < MIN_SAMPLE or count / total < SPIKE_SHARE:
+            continue
+        name = getattr(fclass, "value", str(fclass))
+        out.append(
+            await _upsert_issue(
+                db,
+                category=f"{_SPIKE_PREFIX}{family[:20]}:{name}"[:50],
+                severity="warning",
+                signals={
+                    "ats_family": family,
+                    "failure_class": name,
+                    "count": count,
+                    "total": total,
+                    "window_hours": RECENT_WINDOW_HOURS,
+                },
+                diagnosis=f"{count}/{total} recent {family} runs failed with {name}",
+                now=now,
+            )
+        )
+    return out
+
+
+async def _cost_outliers(
+    db: AsyncSession, *, now: datetime, window_start: datetime
+) -> list[SystemIssue]:
+    rows = (
+        await db.execute(
+            select(RunTrajectory.id, RunTrajectory.cost_usd)
+            .where(
+                RunTrajectory.created_at >= window_start, RunTrajectory.cost_usd > COST_OUTLIER_USD
+            )
+            .order_by(RunTrajectory.cost_usd.desc())
+            .limit(50)
+            .execution_options(skip_tenant_filter=True)
+        )
+    ).all()
+    if not rows:
+        return []
+    return [
+        await _upsert_issue(
+            db,
+            category="cost_outlier",
+            severity="warning",
+            signals={
+                "count": len(rows),
+                "run_ids": [r[0] for r in rows[:10]],
+                "max_usd": float(rows[0][1]),
+                "threshold_usd": COST_OUTLIER_USD,
+            },
+            diagnosis=f"{len(rows)} run(s) cost more than ${COST_OUTLIER_USD:.2f}",
+            now=now,
+        )
+    ]
+
+
+async def _auto_resolve(db: AsyncSession, raised: set[str], static_rules: list[str]) -> int:
+    """Close open issues of evaluated rules that did not fire this tick."""
+    open_issues = (
+        (await db.execute(select(SystemIssue).where(SystemIssue.status == "open"))).scalars().all()
+    )
+    resolved = 0
+    for issue in open_issues:
+        evaluated = issue.category in static_rules or issue.category.startswith(_SPIKE_PREFIX)
+        if evaluated and issue.category not in raised:
+            issue.status = "resolved"
+            resolved += 1
+    return resolved

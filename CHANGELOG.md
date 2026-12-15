@@ -6,7 +6,10 @@ The format is based on Keep a Changelog. This repository is pre-release (no tagg
 
 ## [Unreleased]
 
+- Security: upgraded FastAPI 0.166 / Starlette 1.10 and python-multipart, anyio, jinja2, sentry-sdk to fix 17 published advisories (GHSA-f56c-v883-vx8r, GHSA-86qp-5c8j-p5mr, GHSA-x746-7m8f-x49c, GHSA-wqp7-x3pw-xc5r, GHSA-jp82-jpqv-5vv3, GHSA-82w8-qh3p-5jfq, GHSA-wp53-j4wj-2cfg, GHSA-mj87, GHSA-pp6c, GHSA-vffw, GHSA-6jv3, GHSA-5rvq, GHSA-v9pg, GHSA-82r6-8w77-94w6, GHSA-5p39-cfhj-2xmp, GHSA-3w57-8xmc-8v26, GHSA-cpwx-vrp4-4pq7).
+- Sentry: integrations limited to the ones the app uses (no AI-library auto-instrumentation).
 - Applicant PII pinned to the target employer on shared ATS hosts.
+- Docker images install with backend/constraints.txt (tested dependency set).
 - Pre-release development on `main` (v1 posture: invite-only AI job-search copilot with `BROWSER__LIVE_APPLY=false` pending Lane G deployment isolation).
 - Added repository community and governance documentation (`CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`).
 
