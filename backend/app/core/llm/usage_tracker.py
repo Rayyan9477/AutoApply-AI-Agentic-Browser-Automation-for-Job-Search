@@ -9,6 +9,7 @@ transaction) and never raises — usage accounting must never break an LLM call.
 from __future__ import annotations
 
 import structlog
+from prometheus_client import Counter
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.llm.client import LLMResponse
@@ -16,6 +17,15 @@ from app.models.enums import LLMPurpose
 from app.models.llm_usage import LLMUsage
 
 logger = structlog.get_logger(__name__)
+
+# A failed usage write means the user is billed $0 for a call that already happened, so it
+# is counted and logged at error level (alarm on the ``llm_usage_persist_failed`` log line
+# or this counter).
+llm_usage_persist_failures_total = Counter(
+    "llm_usage_persist_failures_total",
+    "LLM/agent usage rows that failed to persist (spend went unrecorded)",
+    ["kind"],
+)
 
 
 def _coerce_purpose(purpose: str | LLMPurpose) -> LLMPurpose:
@@ -72,15 +82,27 @@ async def persist_usage_for_user(
     response: LLMResponse,
     purpose: str | LLMPurpose = "general",
     trace_id: str | None = None,
-) -> None:
-    """Best-effort: persist a usage row in a dedicated session. Never raises."""
+) -> bool:
+    """Persist a usage row in a dedicated session. Never raises.
+
+    Returns True when persisted. On failure the spend is unrecorded (the user is billed
+    $0), so this logs ``llm_usage_persist_failed`` at error level and increments
+    ``llm_usage_persist_failures_total{kind="llm"}``, then returns False.
+    """
     try:
         from app.db.session import async_session_factory
 
         async with async_session_factory() as db:
-            await record_usage(
-                db, response, user_id=user_id, purpose=purpose, trace_id=trace_id
-            )
+            await record_usage(db, response, user_id=user_id, purpose=purpose, trace_id=trace_id)
+        return True
     except Exception as exc:
-        # Usage accounting must never break the LLM call — swallow and log.
-        logger.warning("llm_usage_persist_failed", user_id=user_id, error=str(exc))
+        # Usage accounting must never break the LLM call, but it must never be silent.
+        llm_usage_persist_failures_total.labels(kind="llm").inc()
+        logger.error(
+            "llm_usage_persist_failed",
+            user_id=user_id,
+            model=response.model,
+            cost_usd=response.cost_usd,
+            error=str(exc),
+        )
+        return False

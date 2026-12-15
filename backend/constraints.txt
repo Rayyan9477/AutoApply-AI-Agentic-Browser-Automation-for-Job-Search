@@ -3,6 +3,9 @@
 #   uv pip compile pyproject.toml --extra dev --extra postgres --extra aws --python-version 3.11 --universal \
 #       -c <tested baseline pins: fastapi 0.128.0, sqlalchemy 2.0.42, pytest 8.3.3, weasyprint 66.0, spacy 3.7.2, ...>
 # Updated 2026-12-10 (FastAPI/Starlette CVE lane): anyio, fastapi, jinja2, python-multipart, sentry-sdk, starlette; resolution verified.
+# Known open advisory: anyio 4.16.0 is in GHSA-g36m-r6gw-cj73 (>=4.5.0,<=4.16.0, no fixed release; GitHub repo advisory, not in
+# OSV). Accepted as unreachable (no app call to anyio run_process/open_process; see pyproject.toml). Re-check when anyio >4.16.0 ships;
+# CVE gates should query GitHub repo advisories (/repos/{owner}/{repo}/security-advisories) as well as OSV.
 # Cross-platform: ONE universal resolution. Entries with an environment marker (e.g. colorama /
 # pywin32 on win32, uvloop off win32) apply per platform; the same pins resolve on win32 and
 # x86_64-manylinux_2_28 (checked with uv pip compile --python-platform for both).

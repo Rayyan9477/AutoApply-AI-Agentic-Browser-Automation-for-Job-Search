@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict
 from app.config.settings import get_settings
 from app.core.exceptions import LLMProviderError, LLMRateLimitError, LLMTimeoutError
 from app.core.llm.mantle import get_mantle_token
+from app.core.llm.pricing import local_price_tokens
 from app.observability.metrics import (
     llm_cost_usd,
     llm_latency_seconds,
@@ -172,7 +173,12 @@ class LLMClient:
         metadata = self._portkey_metadata()
         last_error: Exception | None = None
 
+        from app.core.llm import budget
+
         for attempt_model in model_chain:
+            # Platform ceiling is re-checked before EVERY provider attempt (fallbacks too);
+            # raised outside the try so it is never swallowed into the fallback chain.
+            await budget.assert_platform_within_budget()
             provider = attempt_model.split("/")[0] if "/" in attempt_model else "openai"
             start = time.perf_counter()
             try:
@@ -212,15 +218,12 @@ class LLMClient:
                     # A model missing from litellm's static price map raises here even
                     # though the call already succeeded — never fail a billed call on it.
                     logger.warning("llm_cost_unavailable", model=attempt_model, error=str(cost_exc))
-                    # Shared fallback table (offline / unmapped model) so spend still counts
-                    # toward the budget. Imported lazily: usage.py imports this module.
-                    from app.core.automation.runtime.usage import price_tokens
-
-                    cost = price_tokens(
+                    # Local price table (offline / unmapped model): fallback models must never
+                    # bill $0, or they bypass the per-user and platform budgets.
+                    cost = local_price_tokens(
                         attempt_model,
                         usage.prompt_tokens or 0,
                         usage.completion_tokens or 0,
-                        bedrock=False,
                     )
 
                 self._record_metrics(
@@ -375,7 +378,7 @@ class LLMClient:
             return
         from app.core.llm.budget import assert_within_budget
 
-        await assert_within_budget(self._user_id)
+        await assert_within_budget(self._user_id, include_platform=False)
 
     async def _persist_usage(self, response: LLMResponse, purpose: str) -> None:
         """Persist a per-user usage row after a successful call (no-op when unbound)."""
