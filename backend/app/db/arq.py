@@ -6,6 +6,7 @@ import structlog
 from arq import create_pool
 from arq.connections import ArqRedis, RedisSettings
 
+from app.config.connections import build_redis_settings
 from app.config.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -13,11 +14,16 @@ logger = structlog.get_logger(__name__)
 _pool: ArqRedis | None = None
 
 
+def arq_redis_settings() -> RedisSettings:
+    """arq settings from ``REDIS__*`` parts (raw token, ssl), else ``REDIS_URL`` via from_dsn."""
+    return build_redis_settings(get_settings())
+
+
 async def init_arq_pool() -> None:
     """Create the Arq pool at startup. Degrades gracefully if Redis is unavailable."""
     global _pool
     try:
-        _pool = await create_pool(RedisSettings.from_dsn(get_settings().redis_url))
+        _pool = await create_pool(arq_redis_settings())
         logger.info("arq_pool_ready")
     except Exception as exc:
         _pool = None

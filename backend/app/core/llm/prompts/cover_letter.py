@@ -161,6 +161,14 @@ Instructions:
 - Do NOT fabricate details about the referral relationship
 """
 
+_PLAIN_TEXT_RULES = """
+Output format:
+- Return ONLY the letter body as plain text: no markdown, no headings, no title line such as
+  "Cover Letter", no horizontal rules (---), no bold/italic markers, no bullet lists
+- Separate paragraphs with a blank line
+- Use the candidate's real name only if it appears in the resume; never use placeholders
+"""
+
 TEMPLATE_PROMPTS: dict[CoverLetterTemplate, str] = {
     CoverLetterTemplate.STANDARD: PROMPT_STANDARD,
     CoverLetterTemplate.TECHNICAL: PROMPT_TECHNICAL,
@@ -198,26 +206,59 @@ def select_best_template(
     desc_lower = job_description.lower()
 
     executive_keywords = {
-        "vp", "vice president", "director", "chief", "head of",
-        "cto", "ceo", "cfo", "coo", "svp", "evp", "partner",
-        "president", "managing director",
+        "vp",
+        "vice president",
+        "director",
+        "chief",
+        "head of",
+        "cto",
+        "ceo",
+        "cfo",
+        "coo",
+        "svp",
+        "evp",
+        "partner",
+        "president",
+        "managing director",
     }
     if any(kw in title_lower for kw in executive_keywords):
         return CoverLetterTemplate.EXECUTIVE
 
     technical_keywords = {
-        "engineer", "developer", "architect", "devops", "sre",
-        "data scientist", "machine learning", "software", "backend",
-        "frontend", "fullstack", "full-stack", "platform", "infrastructure",
-        "security engineer", "cloud engineer", "mlops",
+        "engineer",
+        "developer",
+        "architect",
+        "devops",
+        "sre",
+        "data scientist",
+        "machine learning",
+        "software",
+        "backend",
+        "frontend",
+        "fullstack",
+        "full-stack",
+        "platform",
+        "infrastructure",
+        "security engineer",
+        "cloud engineer",
+        "mlops",
     }
     if any(kw in title_lower for kw in technical_keywords):
         return CoverLetterTemplate.TECHNICAL
 
     creative_keywords = {
-        "designer", "creative", "content", "copywriter", "brand",
-        "ux", "ui", "art director", "marketing", "social media",
-        "storytelling", "editorial",
+        "designer",
+        "creative",
+        "content",
+        "copywriter",
+        "brand",
+        "ux",
+        "ui",
+        "art director",
+        "marketing",
+        "social media",
+        "storytelling",
+        "editorial",
     }
     if any(kw in title_lower or kw in desc_lower for kw in creative_keywords):
         return CoverLetterTemplate.CREATIVE
@@ -244,9 +285,7 @@ def render_prompt(
     Returns:
         Fully rendered prompt string ready for LLM completion.
     """
-    company_section = (
-        f"COMPANY INFORMATION:\n{company_info}" if company_info else ""
-    )
+    company_section = f"COMPANY INFORMATION:\n{company_info}" if company_info else ""
     prompt_template = TEMPLATE_PROMPTS[template]
 
     kwargs: dict[str, str] = {
@@ -257,4 +296,4 @@ def render_prompt(
     if template == CoverLetterTemplate.REFERRAL:
         kwargs["referral_info"] = referral_info or "No referral details provided."
 
-    return prompt_template.format(**kwargs)
+    return prompt_template.format(**kwargs) + _PLAIN_TEXT_RULES

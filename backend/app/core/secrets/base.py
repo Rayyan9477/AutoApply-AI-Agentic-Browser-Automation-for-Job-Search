@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
 
 from pydantic import BaseModel
+
+
+def context_aad(context: dict[str, str]) -> bytes:
+    """Canonical AAD bytes for a secrets context (shared by every AEAD provider)."""
+    return json.dumps(context, sort_keys=True, separators=(",", ":")).encode()
 
 
 class EncryptedBlob(BaseModel):
@@ -25,7 +31,8 @@ class SecretsProvider(ABC):
 
     ``context`` is a set of key/value pairs (e.g. ``{user_id, kind, provider}``) bound to
     the ciphertext as additional authenticated data where the backend supports it (KMS);
-    the local Fernet backend accepts it for interface parity.
+    the local backend binds it via AES-GCM AAD (scheme ``envelope-fernet-aead-v1``); legacy
+    unbound ``envelope-fernet-v1`` blobs still decrypt.
     """
 
     @abstractmethod
@@ -36,6 +43,11 @@ class SecretsProvider(ABC):
 
     @abstractmethod
     async def rotate(self, blob: EncryptedBlob, *, context: dict[str, str]) -> EncryptedBlob: ...
+
+    @property
+    def current_scheme(self) -> str | None:
+        """Scheme new writes use; ``None`` means rotate_all only looks at the KEK id."""
+        return None
 
     @property
     @abstractmethod

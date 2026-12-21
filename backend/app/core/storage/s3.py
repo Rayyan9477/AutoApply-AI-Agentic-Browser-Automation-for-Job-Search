@@ -1,6 +1,6 @@
 """S3-compatible object storage (AWS S3, Cloudflare R2, Backblaze B2, MinIO).
 
-Selected via ``STORAGE__PROVIDER=s3``. ``aioboto3`` is imported lazily (it lives in the
+Selected via ``STORAGE__PROVIDER=s3``. ``aiobotocore`` is imported lazily (it lives in the
 ``[aws]`` extra) so importing this module never requires the dependency. Keys are the same
 opaque ``users/{uid}/…`` paths the local backend uses; ``StorageService`` enforces tenant
 prefixes on top. ``url_for`` returns a presigned GET URL so clients can download directly
@@ -31,11 +31,15 @@ class S3FileStorage:
         endpoint_url: str | None = None,
         access_key_id: str | None = None,
         secret_access_key: str | None = None,
+        sse: str | None = None,
+        kms_key_id: str | None = None,
     ) -> None:
-        import aioboto3  # type: ignore[import-untyped]  # lazy: only needed when provider=s3
+        from aiobotocore.session import get_session  # lazy: only needed when provider=s3
 
         self._bucket = bucket
-        self._session = aioboto3.Session()
+        self._sse = sse or None
+        self._kms_key_id = kms_key_id or None
+        self._session = get_session()
         self._client_kwargs: dict[str, Any] = {"service_name": "s3"}
         if region:
             self._client_kwargs["region_name"] = region
@@ -45,13 +49,29 @@ class S3FileStorage:
             self._client_kwargs["aws_access_key_id"] = access_key_id
             self._client_kwargs["aws_secret_access_key"] = secret_access_key
 
+    def _sse_params(self) -> dict[str, str]:
+        """put_object encryption params: SSE-KMS when a key id (or sse=aws:kms) is set."""
+        sse = self._sse or ("aws:kms" if self._kms_key_id else None)
+        if not sse:
+            return {}
+        params = {"ServerSideEncryption": sse}
+        if sse == "aws:kms" and self._kms_key_id:
+            params["SSEKMSKeyId"] = self._kms_key_id
+        return params
+
     def _client(self) -> Any:
         """Return an async-context-manager S3 client."""
-        return self._session.client(**self._client_kwargs)
+        return self._session.create_client(**self._client_kwargs)
 
     async def put(self, key: str, data: bytes, *, content_type: str) -> StoredObject:
         async with self._client() as s3:
-            await s3.put_object(Bucket=self._bucket, Key=key, Body=data, ContentType=content_type)
+            await s3.put_object(
+                Bucket=self._bucket,
+                Key=key,
+                Body=data,
+                ContentType=content_type,
+                **self._sse_params(),
+            )
         return StoredObject(key=key, size=len(data), content_type=content_type)
 
     async def get(self, key: str) -> bytes:

@@ -26,5 +26,7 @@ def get_storage() -> FileStorage:
             endpoint_url=cfg.endpoint_url or None,
             access_key_id=cfg.access_key_id.get_secret_value() or None,
             secret_access_key=cfg.secret_access_key.get_secret_value() or None,
+            sse=cfg.sse or None,
+            kms_key_id=cfg.kms_key_id or None,
         )
     raise ValueError(f"Unknown storage provider: {cfg.provider}")
