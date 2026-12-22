@@ -1,9 +1,11 @@
 """Pydantic schemas for resume-related API requests and responses."""
 
-from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.config.constants import RESUME_TEMPLATES
+from app.schemas.types import UTCDatetime
 
 
 class ResumeUploadResponse(BaseModel):
@@ -14,6 +16,8 @@ class ResumeUploadResponse(BaseModel):
     file_format: str
     word_count: int
     skills_detected: list[str] = Field(default_factory=list)
+    parse_status: str = "ok"
+    parse_error: str | None = None
 
 
 class ResumeGenerateRequest(BaseModel):
@@ -23,6 +27,13 @@ class ResumeGenerateRequest(BaseModel):
     job_id: str
     template_id: str = "modern"
     output_formats: list[str] = Field(default_factory=lambda: ["pdf", "docx"])
+
+    @field_validator("template_id")
+    @classmethod
+    def _known_template(cls, v: str) -> str:
+        if v not in RESUME_TEMPLATES:
+            raise ValueError(f"Unknown template_id; expected one of {RESUME_TEMPLATES}")
+        return v
 
 
 class ResumeScoreRequest(BaseModel):
@@ -65,8 +76,10 @@ class ResumeResponse(BaseModel):
     has_pdf: bool = False
     has_docx: bool = False
     ats_score: float | None = None
-    created_at: datetime
-    updated_at: datetime
+    parse_status: str = "ok"
+    parse_error: str | None = None
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
 
     @model_validator(mode="before")
     @classmethod
@@ -86,6 +99,12 @@ class ResumeResponse(BaseModel):
                 "has_docx": bool(data.get("file_path_docx")),
             }
         return data
+
+
+class ResumeDetailResponse(ResumeResponse):
+    """Single-resume GET only: adds the extracted text (the list stays lean)."""
+
+    content_text: str | None = None
 
 
 class ResumeListResponse(BaseModel):
