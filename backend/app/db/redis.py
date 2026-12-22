@@ -1,12 +1,21 @@
 """Async Redis connection pool management."""
 
 import contextlib
+import re
 
 import structlog
 from redis.asyncio import ConnectionPool, Redis
 from redis.exceptions import RedisError
 
+from app.config.connections import redact_url
+
 logger = structlog.get_logger(__name__)
+
+
+def _scrub(message: str) -> str:
+    """Drop any ``user:password@`` userinfo that a driver error message echoes back."""
+    return re.sub(r"://\S*@", "://", message)
+
 
 _redis_pool: ConnectionPool | None = None
 _redis_client: Redis | None = None
@@ -29,12 +38,12 @@ async def init_redis_pool(redis_url: str) -> None:
         _redis_client = Redis(connection_pool=_redis_pool)
         # Verify connectivity
         await _redis_client.ping()
-        logger.info("redis_connected", url=redis_url)
+        logger.info("redis_connected", url=redact_url(redis_url))
     except RedisError as e:
         logger.warning(
             "redis_connection_failed",
-            url=redis_url,
-            error=str(e),
+            url=redact_url(redis_url),
+            error=_scrub(str(e)),
         )
         # Close the half-open client/pool before dropping the references, or the failed
         # connection leaks (the pool's finalizer is not guaranteed under asyncio).

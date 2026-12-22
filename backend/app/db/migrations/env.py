@@ -8,19 +8,23 @@ import alembic_postgresql_enum  # noqa: F401  # registers enum autogenerate/sync
 from alembic import context
 from alembic.autogenerate.api import AutogenContext
 from sqlalchemy import pool
-from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import async_engine_from_config
+from sqlalchemy.engine import URL, Connection
+from sqlalchemy.ext.asyncio import create_async_engine
 
+from app.config.connections import build_database_url
 from app.config.settings import get_settings
+from app.db.session import engine_kwargs
 from app.models import Base
 from app.models.base import UTCDateTime
 
 # Alembic Config object
 config = context.config
 
-# Use the application's configured database URL (respects the DATABASE_URL env var),
-# so migrations target the same DB the app uses on both SQLite and Postgres.
-config.set_main_option("sqlalchemy.url", get_settings().database_url)
+# Build the URL from DB__* parts (or DATABASE_URL) so migrations target the same DB the app
+# uses. The URL object is handed to the engine directly: it never round-trips through the
+# ini section, where ConfigParser interpolation chokes on '%' in passwords.
+_settings = get_settings()
+db_url = build_database_url(_settings)
 
 # Interpret the config file for Python logging
 if config.config_file_name is not None:
@@ -38,12 +42,25 @@ def render_item(type_: str, obj: Any, autogen_context: AutogenContext) -> str | 
     return False
 
 
+def migration_engine_kwargs(url: URL | str) -> dict[str, Any]:
+    """TLS/connect args only: NullPool rejects the pool sizing kwargs."""
+    kwargs = engine_kwargs(url, _settings.db)
+    for key in ("pool_size", "max_overflow", "pool_recycle"):
+        kwargs.pop(key, None)
+    return kwargs
+
+
+def offline_url(url: URL | str) -> str:
+    """Offline-mode URL string handed straight to ``context.configure`` (no ini round-trip)."""
+    return url.render_as_string(hide_password=False) if isinstance(url, URL) else url
+
+
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode.
 
     Generates SQL scripts without connecting to the database.
     """
-    url = config.get_main_option("sqlalchemy.url")
+    url = offline_url(db_url)
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -76,10 +93,10 @@ def do_run_migrations(connection: Connection) -> None:
 
 async def run_async_migrations() -> None:
     """Run migrations in 'online' mode with async engine."""
-    connectable = async_engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
+    connectable = create_async_engine(
+        db_url,
         poolclass=pool.NullPool,
+        **migration_engine_kwargs(db_url),
     )
 
     async with connectable.connect() as connection:

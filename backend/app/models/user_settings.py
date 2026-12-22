@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from sqlalchemy import JSON, Float, ForeignKey, Integer, String
+from sqlalchemy import JSON, Boolean, Float, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampMixin
@@ -40,6 +40,14 @@ class UserSettings(TimestampMixin, Base):
 
     # Candidate profile
     candidate_profile: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+    # Reusable answers for application forms (work authorisation, salary, ...). The EEO answers
+    # are NOT stored here: they live envelope-encrypted in CredentialStore (kind applicant_eeo).
+    application_answers: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+    # Admin-set: the user may run live browser applies and gets the larger LLM budget. Never
+    # writable through the user-facing settings API.
+    live_apply_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     def __repr__(self) -> str:
         return (

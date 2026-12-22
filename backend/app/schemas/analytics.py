@@ -13,7 +13,7 @@ class DashboardStats(BaseModel):
     applications_interview: int = 0
     applications_rejected: int = 0
     applications_offer: int = 0
-    avg_ats_score: float = 0.0
+    avg_ats_score: float | None = None
     total_llm_cost_usd: float = 0.0
 
 
