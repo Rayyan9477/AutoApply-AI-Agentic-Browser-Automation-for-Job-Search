@@ -49,6 +49,12 @@ class Resume(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
     # Extracted text for search and analysis
     content_text: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # Parse outcome: ok | failed | pending
+    parse_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="ok", server_default="ok"
+    )
+    parse_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     # Relationships
     base_resume: Mapped["Resume | None"] = relationship(
         remote_side="Resume.id",

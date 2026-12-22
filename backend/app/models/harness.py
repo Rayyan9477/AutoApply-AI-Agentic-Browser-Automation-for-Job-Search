@@ -1,7 +1,7 @@
 """Self-evolving harness models: run trajectories, verdicts, diagnoses, skills, issues."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, ClassVar
 
 from sqlalchemy import (
     JSON,
@@ -14,7 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, validates
 
 from app.models.base import (
     Base,
@@ -45,6 +45,30 @@ class RunTrajectory(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
     # IDs of the domain skills injected into this run's prompt — the verdict feeds back to
     # score them (the self-evolving feedback loop).
     skills_used: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, default=list)
+    # Live-apply evidence for the judge/diagnosis (all optional; older runs have none).
+    signals: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    evidence: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    outcome: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    ats_family: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    host: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    history_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    failure_class: Mapped[FailureClass | None] = mapped_column(
+        pg_enum(FailureClass, "failure_class"), nullable=True
+    )
+    stop_reason: Mapped[str | None] = mapped_column(String(20), nullable=True)
+
+    _CAPS: ClassVar[dict[str, int]] = {
+        "stop_reason": 20,
+        "ats_family": 40,
+        "host": 255,
+        "history_key": 500,
+        "outcome": 40,
+    }
+
+    @validates("stop_reason", "ats_family", "host", "history_key", "outcome")
+    def _cap_strings(self, key: str, value: str | None) -> str | None:
+        """Worker-written text is truncated to the column width (PG would reject an overflow)."""
+        return value[: self._CAPS[key]] if isinstance(value, str) else value
 
 
 class RunVerdict(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
@@ -52,8 +76,9 @@ class RunVerdict(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
 
     __tablename__ = "run_verdicts"
 
+    # One verdict per run (migration 0013 dedupes legacy duplicates).
     run_id: Mapped[str] = mapped_column(
-        String(32), ForeignKey("run_trajectories.id", ondelete="CASCADE"), index=True
+        String(32), ForeignKey("run_trajectories.id", ondelete="CASCADE"), index=True, unique=True
     )
     verdict: Mapped[RunVerdictResult] = mapped_column(
         pg_enum(RunVerdictResult, "run_verdict"), nullable=False
@@ -61,6 +86,8 @@ class RunVerdict(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
     confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
     judged_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # Who produced it: 'llm' | 'rule' | 'human' (NULL on legacy rows).
+    source: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
 
 class RunDiagnosis(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
@@ -69,7 +96,7 @@ class RunDiagnosis(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
     __tablename__ = "run_diagnoses"
 
     run_id: Mapped[str] = mapped_column(
-        String(32), ForeignKey("run_trajectories.id", ondelete="CASCADE"), index=True
+        String(32), ForeignKey("run_trajectories.id", ondelete="CASCADE"), index=True, unique=True
     )
     failure_class: Mapped[FailureClass] = mapped_column(
         pg_enum(FailureClass, "failure_class"), nullable=False
@@ -99,6 +126,10 @@ class DomainSkill(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
     )
     pii_checked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_by: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    # Provenance of a distilled skill: the run it came from and how widely it applies
+    # ('host' | 'ats_family' | NULL on legacy rows).
+    source_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    scope: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
 
 class SkillFeedback(UUIDPrimaryKeyMixin, TimestampMixin, Base):

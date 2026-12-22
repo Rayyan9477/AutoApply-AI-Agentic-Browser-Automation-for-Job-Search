@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import JSON, Float, ForeignKey, Index, String, Text, text
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.models.base import (
     Base,
@@ -74,12 +74,26 @@ class Application(UUIDPrimaryKeyMixin, TimestampMixin, TenantMixin, Base):
     response_date: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
     # Metadata
+    # ``notes`` is system-only (worker/reaper failure, simulated, owner-deleted); the user's own
+    # notes live in ``user_notes`` so a system write can never overwrite what they typed.
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    user_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     browser_screenshots: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)
+
+    # Live-apply evidence (set by the worker only): what the site showed after submit.
+    confirmation_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    outcome: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    submission_evidence: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     # Relationships
     job: Mapped["Job"] = relationship(back_populates="applications")
     resume: Mapped["Resume | None"] = relationship(back_populates="applications")
+
+    @validates("confirmation_id", "outcome")
+    def _cap_evidence_strings(self, key: str, value: str | None) -> str | None:
+        """Page-derived text must not overflow its VARCHAR on PostgreSQL (SQLite ignores widths)."""
+        limit = {"confirmation_id": 200, "outcome": 40}[key]
+        return value[:limit] if isinstance(value, str) else value
 
     def __repr__(self) -> str:
         return f"<Application(id={self.id}, job_id={self.job_id}, status='{self.status}')>"
