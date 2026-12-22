@@ -4,20 +4,28 @@ Handles upload, listing, generation, and scoring of resumes.
 Uses DocumentParser for real file parsing and SkillMatcher for skill extraction.
 """
 
+from __future__ import annotations
+
 import asyncio
 import contextlib
+import io
 import re
 import uuid
+import zipfile
 from pathlib import Path
+from typing import Any
 
 import structlog
 from fastapi import UploadFile
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config.settings import get_settings
+from app.core.doc_extract import strip_controls
 from app.core.documents.generator import DocumentGenerator
 from app.core.documents.parser import DocumentParser, ParsedResume
-from app.core.exceptions import ParseError, RecordNotFoundError
+from app.core.documents.sandbox import ResumeParseError
+from app.core.exceptions import AutoApplyError, RecordNotFoundError
 from app.core.llm.factory import build_llm_client_for_user
 from app.core.storage import StorageService, get_storage, keys
 from app.core.storage.documents import (
@@ -27,6 +35,7 @@ from app.core.storage.documents import (
 )
 from app.models.job import Job
 from app.models.resume import Resume
+from app.models.user import User
 from app.schemas.resume import (
     ResumeGenerateRequest,
     ResumeListResponse,
@@ -88,40 +97,112 @@ def _extract_skills(text: str) -> list[str]:
         return _extract_skills_text_based(text)
 
 
+class ResumeUploadError(AutoApplyError):
+    """An upload rejected for a user-fixable reason; carries the HTTP status for the route."""
+
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        super().__init__(message, code=code)
+        self.status_code = status_code
+
+
+_PARSE_FAILED_MESSAGE = "We could not read text from this file. Upload a text-based PDF or DOCX."
+MAX_CONTENT_TEXT_CHARS = 100_000
+
+
+def _has_valid_magic(content: bytes, file_ext: str) -> bool:
+    """Check the file signature (never trust the client-supplied MIME type)."""
+    if file_ext == ".pdf":
+        return content.startswith(b"%PDF-")
+    if file_ext == ".docx":
+        if not content.startswith(b"PK\x03\x04"):
+            return False
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                return "[Content_Types].xml" in zf.namelist()
+        except zipfile.BadZipFile:
+            return False
+    return False
+
+
+async def _lock_user_for_cap(db: AsyncSession, user_id: str) -> None:
+    """Serialize resume-cap check + insert per user (PostgreSQL row lock; SQLite is serial).
+
+    The lock is held until the surrounding transaction commits/rolls back, so concurrent
+    uploads for one user queue here instead of all passing the count check.
+    """
+    bind = db.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
+    # FOR NO KEY UPDATE still serializes uploads but does not conflict with the FOR KEY
+    # SHARE lock FK inserts (refresh_tokens, applications, ...) take on the users row.
+    await db.execute(select(User.id).where(User.id == user_id).with_for_update(key_share=True))
+
+
+async def _enforce_resume_cap(db: AsyncSession, user_id: str, max_resumes: int) -> None:
+    base_count = (
+        await db.execute(
+            select(func.count())
+            .select_from(Resume)
+            .where(Resume.user_id == user_id, Resume.type == "base")
+        )
+    ).scalar_one()
+    if base_count >= max_resumes:
+        raise ResumeUploadError(
+            409,
+            "RESUME_LIMIT",
+            f"Resume limit reached ({max_resumes}). Delete one to upload another.",
+        )
+
+
 async def upload_resume(
     db: AsyncSession,
     file: UploadFile,
     user_id: str,
 ) -> ResumeUploadResponse:
-    """Upload, parse, and store a resume file.
+    """Validate, parse, and store a resume file.
 
-    Saves the file to disk, parses it with DocumentParser to extract
-    text, then uses SkillMatcher for skill detection.
+    Rejects (nothing is saved) when the file is oversize (413), has the wrong signature
+    (415), the user is at their resume cap (409), or no text can be extracted (422).
 
-    Args:
-        db: Async database session.
-        file: Uploaded resume file.
-
-    Returns:
-        Upload response with detected metadata.
+    Raises:
+        ResumeUploadError: With the HTTP status/code for the failure.
     """
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-
+    limits = get_settings().limits
     file_ext = Path(file.filename or "resume.pdf").suffix.lower()
+
+    content = await file.read(limits.max_upload_bytes + 1)
+    if len(content) > limits.max_upload_bytes:
+        raise ResumeUploadError(
+            413,
+            "FILE_TOO_LARGE",
+            f"File too large. Max {limits.max_upload_bytes // (1024 * 1024)}MB.",
+        )
+    if not _has_valid_magic(content, file_ext):
+        raise ResumeUploadError(
+            415, "UNSUPPORTED_FILE", "This file does not look like a valid PDF or DOCX."
+        )
+
+    # Fast unlocked pre-check; the authoritative locked re-check happens before insert.
+    await _enforce_resume_cap(db, user_id, limits.max_resumes_per_user)
+
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     file_id = uuid.uuid4().hex
     dest = UPLOAD_DIR / f"{file_id}{file_ext}"
-
-    content = await file.read()
     dest.write_bytes(content)
 
-    # Parse the document for real text extraction
-    parsed_text = ""
-    word_count = 0
-    skills_detected: list[str] = []
-
     try:
-        parsed: ParsedResume = await _parser.parse(dest)
+        try:
+            parsed: ParsedResume = await _parser.parse(dest)
+        except ResumeParseError as exc:
+            logger.warning("resume_parse_rejected", file=file.filename, reason=exc.message)
+            raise ResumeUploadError(422, "RESUME_PARSE_FAILED", exc.message) from exc
+        except Exception as exc:
+            logger.warning("resume_parse_failed", file=file.filename, error=str(exc))
+            raise ResumeUploadError(422, "RESUME_PARSE_FAILED", _PARSE_FAILED_MESSAGE) from exc
         parsed_text = parsed.raw_text
+        if not parsed_text.strip():
+            logger.warning("resume_parse_empty", file=file.filename)
+            raise ResumeUploadError(422, "RESUME_PARSE_FAILED", _PARSE_FAILED_MESSAGE)
         word_count = parsed.word_count
         skills_detected = _extract_skills(parsed_text)
         logger.info(
@@ -130,25 +211,25 @@ async def upload_resume(
             word_count=word_count,
             skills_count=len(skills_detected),
         )
-    except (ParseError, Exception) as exc:
-        # Parsing failed -- still save the record but with raw byte-decoded text
-        logger.warning(
-            "resume_parse_failed_using_fallback",
-            file=file.filename,
-            error=str(exc),
-        )
-        parsed_text = content.decode("utf-8", errors="ignore")
-        word_count = len(parsed_text.split())
-        # Try skill extraction on the raw text anyway
-        skills_detected = _extract_skills(parsed_text)
 
-    # Move the upload into per-tenant storage (the column holds the storage key, not the
-    # local temp path); then drop the temp file used only for parsing.
-    upload_key = keys.upload_key(user_id, file_id, file_ext.lstrip("."))
-    content_type = PDF_CONTENT_TYPE if file_ext == ".pdf" else DOCX_CONTENT_TYPE
-    await StorageService(get_storage(), user_id).put(upload_key, content, content_type=content_type)
-    with contextlib.suppress(OSError):
-        dest.unlink()
+        # Move the upload into per-tenant storage (the column holds the storage key).
+        upload_key = keys.upload_key(user_id, file_id, file_ext.lstrip("."))
+        content_type = PDF_CONTENT_TYPE if file_ext == ".pdf" else DOCX_CONTENT_TYPE
+        await StorageService(get_storage(), user_id).put(
+            upload_key, content, content_type=content_type
+        )
+    finally:
+        with contextlib.suppress(OSError):
+            dest.unlink()
+
+    # Lock only around re-count + insert so parsing/storage I/O never holds the row lock.
+    try:
+        await _lock_user_for_cap(db, user_id)
+        await _enforce_resume_cap(db, user_id, limits.max_resumes_per_user)
+    except ResumeUploadError:
+        with contextlib.suppress(Exception):
+            await StorageService(get_storage(), user_id).delete(upload_key)
+        raise
 
     resume = Resume(
         user_id=user_id,
@@ -157,10 +238,19 @@ async def upload_resume(
         template_id="modern",
         file_path_pdf=upload_key if file_ext == ".pdf" else None,
         file_path_docx=upload_key if file_ext == ".docx" else None,
-        content_text=parsed_text[:5000],
+        content_text=strip_controls(parsed_text)[:MAX_CONTENT_TEXT_CHARS],
+        parse_status="ok",
+        parse_error=None,
     )
     db.add(resume)
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        # Do not orphan the stored upload when the row cannot be inserted.
+        await db.rollback()
+        with contextlib.suppress(Exception):
+            await StorageService(get_storage(), user_id).delete(upload_key)
+        raise
     await db.refresh(resume)
 
     logger.info("resume_uploaded", resume_id=resume.id, filename=file.filename)
@@ -171,6 +261,8 @@ async def upload_resume(
         file_format=file_ext.lstrip("."),
         word_count=word_count,
         skills_detected=skills_detected,
+        parse_status="ok",
+        parse_error=None,
     )
 
 
@@ -198,6 +290,30 @@ async def get_resume(db: AsyncSession, resume_id: str) -> Resume:
     return resume
 
 
+async def delete_resume(db: AsyncSession, resume_id: str, user_id: str) -> None:
+    """Delete a resume by ID and remove its files from storage.
+
+    Args:
+        db: Async database session.
+        resume_id: UUID of the resume to delete.
+        user_id: Owner user ID for tenant storage isolation.
+
+    Raises:
+        RecordNotFoundError: If resume does not exist.
+    """
+    resume = await get_resume(db, resume_id)
+    storage = StorageService(get_storage(), user_id)
+    for path in (resume.file_path_pdf, resume.file_path_docx):
+        if path:
+            try:
+                await storage.delete(path)
+            except Exception as exc:
+                logger.warning("resume_file_delete_failed", path=path, error=str(exc))
+    await db.delete(resume)
+    await db.commit()
+    logger.info("resume_deleted", resume_id=resume_id, user_id=user_id)
+
+
 async def _get_job(db: AsyncSession, job_id: str) -> Job:
     """Get a job by ID or raise RecordNotFoundError."""
     result = await db.execute(select(Job).where(Job.id == job_id))
@@ -207,7 +323,7 @@ async def _get_job(db: AsyncSession, job_id: str) -> Job:
     return job
 
 
-def _build_resume_data_from_text(content_text: str) -> dict:
+def _build_resume_data_from_text(content_text: str) -> dict[str, Any]:
     """Convert raw resume text into structured data for templates.
 
     Extracts contact info, sections, and skills from plain text using
@@ -293,10 +409,10 @@ def _build_resume_data_from_text(content_text: str) -> dict:
     }
 
 
-def _parse_experience_section(text: str) -> list[dict]:
+def _parse_experience_section(text: str) -> list[dict[str, Any]]:
     """Parse experience section text into structured entries."""
-    entries: list[dict] = []
-    current: dict | None = None
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
 
     for line in text.split("\n"):
         stripped = line.strip()
@@ -320,18 +436,20 @@ def _parse_experience_section(text: str) -> list[dict]:
     return entries
 
 
-def _parse_education_section(text: str) -> list[dict]:
+def _parse_education_section(text: str) -> list[dict[str, Any]]:
     """Parse education section text into structured entries."""
-    entries: list[dict] = []
+    entries: list[dict[str, Any]] = []
     for line in text.split("\n"):
         stripped = line.strip()
         if not stripped or stripped.startswith(("•", "-", "*")):
             continue
-        entries.append({
-            "degree": stripped,
-            "institution": "",
-            "year": "",
-        })
+        entries.append(
+            {
+                "degree": stripped,
+                "institution": "",
+                "year": "",
+            }
+        )
     return entries
 
 
@@ -447,7 +565,6 @@ async def score_resume(
             resume_id,
             request.job_id,
             resume_text,
-            job_description,
             job,
         )
     except Exception as exc:
@@ -456,7 +573,10 @@ async def score_resume(
             error=str(exc),
         )
         return _score_with_text_fallback(
-            resume_id, request.job_id, resume_text, job_description,
+            resume_id,
+            request.job_id,
+            resume_text,
+            job_description,
         )
 
 
@@ -464,45 +584,12 @@ def _score_with_full_engine(
     resume_id: str,
     job_id: str,
     resume_text: str,
-    job_description: str,
     job: Job,
 ) -> ResumeScoreResponse:
-    """Score using the full ResumeScorer with spaCy."""
-    from app.core.ats.experience_analyzer import ExperienceAnalyzer
-    from app.core.ats.keyword_analyzer import KeywordAnalyzer
-    from app.core.ats.nlp import get_nlp
-    from app.core.ats.scorer import ResumeScorer
-    from app.core.ats.skill_matcher import SkillMatcher
+    """Score with the shared ATS engine (cached spaCy pipeline + extracted profile)."""
+    from app.core.ats.engine import score_resume_against_job
 
-    nlp = get_nlp()
-    skill_matcher = SkillMatcher(nlp)
-    keyword_analyzer = KeywordAnalyzer(nlp)
-    experience_analyzer = ExperienceAnalyzer(nlp)
-    scorer = ResumeScorer(skill_matcher, keyword_analyzer, experience_analyzer)
-
-    # Build candidate profile from resume text
-    candidate_skills = sorted(skill_matcher.extract_skills(resume_text))
-    candidate_profile = {
-        "skills": candidate_skills,
-        "experience": [],
-        "education": [],
-    }
-
-    # Build job metadata from the Job model
-    required_skills: list[str] = []
-    preferred_skills: list[str] = []
-    if job.skills_required and isinstance(job.skills_required, dict):
-        required_skills = job.skills_required.get("required", [])
-        preferred_skills = job.skills_required.get("preferred", [])
-    job_metadata = {
-        "required_skills": required_skills,
-        "preferred_skills": preferred_skills,
-    }
-
-    details = scorer.score_resume(
-        resume_text, job_description, candidate_profile, job_metadata,
-    )
-
+    details = score_resume_against_job(resume_text, job)
     return ResumeScoreResponse(
         resume_id=resume_id,
         job_id=job_id,
@@ -537,8 +624,27 @@ def _score_with_text_fallback(
     # Simple keyword overlap
     resume_words = set(resume_text.lower().split())
     job_words = set(job_description.lower().split()) - {
-        "the", "a", "an", "is", "are", "and", "or", "to", "in", "of", "for",
-        "with", "on", "at", "by", "from", "as", "we", "you", "your", "our",
+        "the",
+        "a",
+        "an",
+        "is",
+        "are",
+        "and",
+        "or",
+        "to",
+        "in",
+        "of",
+        "for",
+        "with",
+        "on",
+        "at",
+        "by",
+        "from",
+        "as",
+        "we",
+        "you",
+        "your",
+        "our",
     }
     keyword_score = len(resume_words & job_words) / len(job_words) if job_words else 0.0
 
@@ -546,13 +652,9 @@ def _score_with_text_fallback(
 
     suggestions: list[str] = []
     if missing:
-        suggestions.append(
-            f"Add these skills to your resume: {', '.join(missing[:5])}"
-        )
+        suggestions.append(f"Add these skills to your resume: {', '.join(missing[:5])}")
     if keyword_score < 0.4:
-        suggestions.append(
-            "Mirror more terminology from the job description in your resume."
-        )
+        suggestions.append("Mirror more terminology from the job description in your resume.")
 
     return ResumeScoreResponse(
         resume_id=resume_id,
@@ -598,8 +700,14 @@ async def optimize_resume(
 
     # Score the resume to get detailed breakdown
     score_result = await score_resume(
-        db, resume_id, ResumeScoreRequest(job_id=target_job_id),
+        db,
+        resume_id,
+        ResumeScoreRequest(job_id=target_job_id),
     )
+    # Persist the pre-optimization score on the SOURCE resume so the optimized
+    # copy's base (via base_resume_id) durably carries the "before" score; the
+    # commit below flushes this session-attached instance.
+    resume.ats_score = score_result.overall_score
 
     # Get optimizer suggestions
     score_breakdown = {
@@ -618,6 +726,7 @@ async def optimize_resume(
 
         optimizer = ATSOptimizer(skill_matcher=SkillMatcher(get_nlp()))
         from app.core.ats.scorer import ScoreDetails
+
         # Build a minimal ScoreDetails for the optimizer
         details = ScoreDetails(
             overall_score=score_result.overall_score,
@@ -629,7 +738,9 @@ async def optimize_resume(
             improvement_suggestions=score_result.suggestions,
         )
         suggestions = optimizer.suggest_improvements(
-            details, resume_text, job_description,
+            details,
+            resume_text,
+            job_description,
         )
     except Exception:
         logger.warning("ats_optimizer_unavailable", exc_info=True)
@@ -644,7 +755,10 @@ async def optimize_resume(
 
     llm = await build_llm_client_for_user(db, user_id)
     prompt = render_ats_optimize_prompt(
-        resume_text, job_description, score_breakdown, suggestions,
+        resume_text,
+        job_description,
+        score_breakdown,
+        suggestions,
     )
     optimized_data = await llm.complete_with_structured_output(
         prompt=prompt,
@@ -683,7 +797,9 @@ async def optimize_resume(
     # Re-score the optimized resume
     try:
         new_score = await score_resume(
-            db, optimized.id, ResumeScoreRequest(job_id=target_job_id),
+            db,
+            optimized.id,
+            ResumeScoreRequest(job_id=target_job_id),
         )
         optimized.ats_score = new_score.overall_score
         await db.commit()

@@ -4,19 +4,31 @@ Handles job CRUD operations, search orchestration across platform
 scrapers, and ATS-based job analysis.
 """
 
-import hashlib
-from typing import Any
+import asyncio
+from dataclasses import dataclass, field
 
 import structlog
+from arq.connections import ArqRedis
+from redis.asyncio import Redis
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.constants import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
-from app.config.settings import get_settings
+from app.config.settings import Environment, get_settings
+from app.core.automation.gate import (
+    BOARDS_MESSAGE,
+    FeatureDisabledError,
+    boards_enabled,
+    require_boards,
+)
 from app.core.automation.platforms import platform_registry
 from app.core.automation.platforms.base import JobListing
-from app.core.exceptions import RecordNotFoundError
+from app.core.exceptions import LLMBudgetExceededError, RecordNotFoundError
 from app.core.job_discovery.exa_search import ExaJobSearch
+from app.core.llm.budget import assert_within_budget
+from app.core.llm.client import LLMResponse
+from app.core.llm.usage_tracker import persist_usage_for_user
+from app.models.enums import LLMPurpose
 from app.models.job import Job
 from app.models.resume import Resume
 from app.observability.metrics import job_searches_total, jobs_found_total
@@ -25,46 +37,136 @@ from app.schemas.job import (
     JobListingResponse,
     JobListResponse,
     JobSearchRequest,
+    JobSearchResponse,
 )
+from app.services.dispatch import enqueue_board_search
+from app.services.exa_quota import ExaQuotaError, consume_exa_quota, exa_cost_per_search
+from app.services.job_persist import persist_listings
 
 logger = structlog.get_logger(__name__)
 
 
-def _job_identity(job: Job) -> str:
-    """Stable, non-empty ``platform_job_id`` for a scraped listing.
+UNAVAILABLE_COPY = "Job search is temporarily unavailable. Please try again."
+BOARD_UNAVAILABLE_COPY = "This source is temporarily unavailable."
+NEEDS_RESUME_COPY = "Upload a resume to see your match."
 
-    Browser-scraped listings often arrive with a blank id (the agent returned no ``id`` field);
-    without a stable value distinct listings collide on the ``(user, platform, platform_job_id)``
-    unique constraint AND collapse during dedup. Derive one from the URL (hashed, so it fits the
-    column and is stable) when the id is blank.
-    """
-    pid = (job.platform_job_id or "").strip()
-    if pid:
-        return pid
-    url = (job.url or "").strip()
-    if url:
-        return "url:" + hashlib.sha1(url.encode()).hexdigest()[:16]
-    return ""
+
+def _platform_warning(platform: str, exc: Exception) -> str:
+    """User-safe ``"<platform>: <fixed copy>"``; the raw reason is logged by the caller only."""
+    logger.info("job_search.warning_suppressed_detail", platform=platform, error=str(exc)[:300])
+    return f"{platform}: {UNAVAILABLE_COPY}"
+
+
+@dataclass
+class BoardOutcome:
+    """Result of one board's search: listings plus a ``done|failed|timeout`` status."""
+
+    name: str
+    listings: list[JobListing] = field(default_factory=list)
+    status: str = "done"
+    error: str | None = None  # the ``"<platform>: <reason>"`` warning when not ``done``
+
+
+def _budget_error(exc: BaseException | None) -> LLMBudgetExceededError | None:
+    """The budget error behind ``exc`` (the platform layer wraps it in a ``SearchError``)."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, LLMBudgetExceededError):
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+async def _search_board(
+    name: str, request: JobSearchRequest, timeout_s: float, user_id: str | None = None
+) -> BoardOutcome:
+    """Run one board platform's search, capped at ``timeout_s``; a failure becomes an outcome."""
+    require_boards()  # defense in depth: a direct worker call cannot slip past the kill switch
+    try:
+        platform = platform_registry.create(name)
+        listings: list[JobListing] = await asyncio.wait_for(
+            platform.search(
+                query=request.query,
+                location=request.location,
+                filters=request.filters or None,
+                user_id=user_id,
+            ),
+            timeout=timeout_s,
+        )
+    except TimeoutError:  # asyncio.TimeoutError is the builtin since 3.11
+        logger.warning("job_search.platform_timeout", platform=name, timeout_s=timeout_s)
+        return BoardOutcome(name, [], "timeout", f"{name}: timed out after {timeout_s}s")
+    except Exception as exc:
+        if _budget_error(exc) is not None:
+            logger.warning("job_search.platform_budget_exceeded", platform=name)
+            return BoardOutcome(name, [], "failed", f"{name}: monthly LLM budget reached")
+        logger.error("job_search.platform_search_failed", platform=name, error=str(exc))
+        return BoardOutcome(name, [], "failed", _platform_warning(name, exc))
+    logger.info("job_search.platform_results", platform=name, count=len(listings))
+    job_searches_total.labels(platform=name).inc()
+    jobs_found_total.labels(platform=name).inc(len(listings))
+    return BoardOutcome(name, listings)
+
+
+async def _search_exa(
+    request: JobSearchRequest, user_id: str, redis: Redis | None = None
+) -> tuple[list[JobListing], str | None]:
+    """Exa semantic search (the primary source); a failure or missing setup becomes a warning."""
+    try:
+        api_key = get_settings().exa_api_key.get_secret_value()
+        exa = ExaJobSearch(api_key=api_key)
+        if not exa.available:  # a dead default source must not look like "no jobs found"
+            reason = "exa-py package not installed" if api_key else "exa api key not configured"
+            logger.warning("job_search.exa_unavailable", reason=reason)
+            return [], f"exa: {UNAVAILABLE_COPY}"
+        await assert_within_budget(user_id)  # 402/503 before any paid Exa call
+        await consume_exa_quota(redis, user_id)  # over the daily cap raises (429)
+        listings = await exa.search_jobs(
+            query=request.query,
+            location=request.location,
+            num_results=min(request.limit, 10),
+        )
+    except (ExaQuotaError, LLMBudgetExceededError):
+        raise
+    except Exception as exc:
+        logger.warning("job_search.exa_failed", error=str(exc))
+        return [], _platform_warning("exa", exc)
+    await persist_usage_for_user(
+        user_id,
+        LLMResponse(content="", model="exa-search", provider="exa", cost_usd=exa_cost_per_search),
+        purpose=LLMPurpose.JOB_SEARCH,
+    )
+    logger.info("job_search.exa_results", count=len(listings))
+    job_searches_total.labels(platform="exa").inc()
+    jobs_found_total.labels(platform="exa").inc(len(listings))
+    return listings, None
+
+
+async def _exa_outcome(
+    request: JobSearchRequest, user_id: str, redis: Redis | None
+) -> BoardOutcome:
+    listings, warning = await _search_exa(request, user_id, redis)
+    return BoardOutcome("exa", listings, "failed" if warning else "done", warning)
 
 
 async def search_jobs(
     db: AsyncSession,
     request: JobSearchRequest,
     user_id: str,
-) -> JobListResponse:
-    """Search for jobs across configured platforms.
+    pool: ArqRedis | None = None,
+) -> JobSearchResponse:
+    """Search the selected sources and persist the results.
 
-    Iterates over requested platforms, calls each platform's ``search``
-    method, converts results to ``Job`` model instances, and persists
-    them to the database. Partial failures are logged and skipped so
-    that results from healthy platforms are still returned.
-
-    Args:
-        db: Async database session.
-        request: Job search parameters.
-
-    Returns:
-        Paginated list of matching job listings.
+    Only the platforms in ``request.platforms`` run: ``"exa"`` is Exa semantic search (the
+    primary source, listed first in the results) and any other name is a registered board
+    platform. Boards drive a real browser: with an Arq ``pool`` (and a live worker) they are
+    handed to the ``search_boards`` task and the response returns at once with a ``search_id``
+    and ``pending_boards`` (their results arrive over the WebSocket and the status endpoint,
+    not in ``warnings``). Without a pool, a worker, or when the enqueue fails, they run inline
+    exactly as before, concurrently, each capped at ``settings.browser.search_timeout_s``.
+    A failing, timed-out or unknown source is skipped and reported in ``warnings``
+    (``"<platform>: <reason>"``). An empty selection searches nothing.
     """
     logger.info(
         "job_search_requested",
@@ -74,182 +176,78 @@ async def search_jobs(
         limit=request.limit,
     )
 
-    platforms_to_search = request.platforms or platform_registry.list_platforms()
-
-    if not platforms_to_search:
-        logger.warning("job_search.no_platforms_available")
-        return JobListResponse(
+    selected = list(dict.fromkeys(request.platforms))  # de-duplicated, order kept
+    if not selected:
+        logger.warning("job_search.no_platforms_selected")
+        return JobSearchResponse(
             items=[],
             total=0,
             page=1,
             page_size=request.limit,
             has_next=False,
+            warnings=["No platforms selected"],
         )
 
-    all_jobs: list[Job] = []
+    if any(name != "exa" for name in selected) and not boards_enabled():
+        raise FeatureDisabledError(BOARDS_MESSAGE)  # reject, never silently strip
 
-    # Pre-fetch the user's existing jobs keyed by (platform, id) so dedup happens in memory. The
-    # previous per-listing SELECT ran under autoflush, so distinct listings sharing an empty/dup
-    # platform_job_id collapsed onto one row (silent data loss) — this also removes that N+1.
-    existing_by_key: dict[tuple[str, str], Job] = {
-        (j.platform, j.platform_job_id): j
-        for j in (
-            await db.execute(select(Job).where(Job.user_id == user_id))
-        ).scalars().all()
-    }
-    seen: set[tuple[str, str]] = set()
-
-    def _register(job: Job) -> None:
-        """Add a new job or fold it onto an already-known one; never append a duplicate."""
-        ident = _job_identity(job)
-        if not ident:  # no id and no url — can't key it; keep as-is (degenerate data)
-            db.add(job)
-            all_jobs.append(job)
-            return
-        # Persist the derived id so distinct blank-id listings don't collide on the unique index.
-        job.platform_job_id = ident
-        key = (job.platform, ident)
-        if key in seen:
-            return
-        seen.add(key)
-        existing = existing_by_key.get(key)
-        if existing is not None:
-            all_jobs.append(existing)
+    warnings: list[str] = []
+    boards: list[str] = []
+    for name in selected:
+        if name == "exa":
+            continue
+        if platform_registry.has(name):
+            boards.append(name)
         else:
-            db.add(job)
-            existing_by_key[key] = job
-            all_jobs.append(job)
+            logger.warning("job_search.platform_not_registered", platform=name)
+            warnings.append(f"{name}: unknown platform")
 
-    for platform_name in platforms_to_search:
-        if not platform_registry.has(platform_name):
-            logger.warning(
-                "job_search.platform_not_registered",
-                platform=platform_name,
-            )
-            continue
-
+    search_id: str | None = None
+    if boards and pool is not None:
         try:
-            platform = platform_registry.create(platform_name)
-            listings: list[JobListing] = await platform.search(
-                query=request.query,
-                location=request.location,
-                filters=request.filters or None,
-            )
-            logger.info(
-                "job_search.platform_results",
-                platform=platform_name,
-                count=len(listings),
-            )
-            job_searches_total.labels(platform=platform_name).inc()
-            jobs_found_total.labels(platform=platform_name).inc(len(listings))
+            queued = await enqueue_board_search(pool, user_id, request, boards)
         except Exception as exc:
-            logger.error(
-                "job_search.platform_search_failed",
-                platform=platform_name,
-                error=str(exc),
-            )
-            continue
+            logger.warning("job_search.enqueue_failed", error=str(exc))
+            warnings.append("boards: queue unavailable, searched inline")
+            queued = None
+        if queued is not None:
+            search_id = queued[0]
 
-        for listing in listings:
-            try:
-                _register(_listing_to_job(listing, user_id))
-            except Exception as exc:
-                logger.warning(
-                    "job_search.listing_conversion_failed",
-                    platform=platform_name,
-                    listing_id=listing.platform_job_id,
-                    error=str(exc),
-                )
-                continue
+    pending = boards if search_id else []
+    inline_boards = [] if search_id else boards
+    if inline_boards and get_settings().environment == Environment.PRODUCTION:
+        # The API image has no browser: never launch one inside the API process in production.
+        logger.warning("job_search.inline_boards_blocked_in_production", boards=inline_boards)
+        warnings.extend(f"{b}: {BOARD_UNAVAILABLE_COPY}" for b in inline_boards)
+        inline_boards = []
+    timeout_s = get_settings().browser.search_timeout_s
+    sources = (["exa"] if "exa" in selected else []) + inline_boards
+    outcomes = await asyncio.gather(
+        *(
+            _exa_outcome(request, user_id, pool)
+            if name == "exa"
+            else _search_board(name, request, timeout_s, user_id)
+            for name in sources
+        )
+    )
 
-    # ------------------------------------------------------------------
-    # Exa AI semantic search (supplementary, non-blocking)
-    # ------------------------------------------------------------------
-    try:
-        settings = get_settings()
-        exa_key = settings.exa_api_key.get_secret_value()
-        exa = ExaJobSearch(api_key=exa_key)
-        if exa.available:
-            exa_listings = await exa.search_jobs(
-                query=request.query,
-                location=request.location,
-                num_results=min(request.limit, 10),
-            )
-            for listing in exa_listings:
-                try:
-                    _register(_listing_to_job(listing, user_id))
-                except Exception:
-                    continue
-            logger.info("job_search.exa_results", count=len(exa_listings))
-            job_searches_total.labels(platform="exa").inc()
-            jobs_found_total.labels(platform="exa").inc(len(exa_listings))
-    except Exception as exc:
-        logger.debug("job_search.exa_skipped", reason=str(exc))
+    batches: list[tuple[str, list[JobListing]]] = []
+    for outcome in outcomes:
+        if outcome.error:
+            warnings.append(outcome.error)
+        batches.append((outcome.name, outcome.listings))
+    all_jobs = await persist_listings(db, user_id, batches)
 
-    if all_jobs:
-        try:
-            await db.commit()
-            for job in all_jobs:
-                await db.refresh(job)
-        except Exception as exc:
-            logger.error("job_search.commit_failed", error=str(exc))
-            await db.rollback()
-            all_jobs = []
-
-    # Apply limit
     limited = all_jobs[: request.limit]
-    items = [JobListingResponse.model_validate(j) for j in limited]
-
-    return JobListResponse(
-        items=items,
+    return JobSearchResponse(
+        items=[JobListingResponse.model_validate(j) for j in limited],
         total=len(all_jobs),
         page=1,
         page_size=request.limit,
         has_next=len(all_jobs) > request.limit,
-    )
-
-
-def _listing_to_job(listing: JobListing, user_id: str) -> Job:
-    """Convert a platform ``JobListing`` to a ``Job`` database model.
-
-    Args:
-        listing: Normalized job listing from a platform scraper.
-
-    Returns:
-        A new unsaved ``Job`` model instance.
-    """
-    salary_range: str | None = None
-    if listing.salary_min is not None and listing.salary_max is not None:
-        salary_range = (
-            f"{listing.salary_currency} "
-            f"{listing.salary_min:,.0f} - {listing.salary_max:,.0f}"
-        )
-    elif listing.salary_min is not None:
-        salary_range = f"{listing.salary_currency} {listing.salary_min:,.0f}+"
-    elif listing.salary_max is not None:
-        salary_range = f"Up to {listing.salary_currency} {listing.salary_max:,.0f}"
-
-    skills_dict: dict[str, Any] | None = None
-    if listing.skills_required or listing.skills_preferred:
-        skills_dict = {
-            "required": listing.skills_required,
-            "preferred": listing.skills_preferred,
-        }
-
-    return Job(
-        user_id=user_id,
-        platform=listing.platform,
-        platform_job_id=listing.platform_job_id,
-        title=listing.title,
-        company=listing.company,
-        location=listing.location,
-        url=listing.url,
-        description=listing.description,
-        salary_range=salary_range,
-        job_type=listing.job_type or None,
-        remote=listing.remote,
-        skills_required=skills_dict,
-        status="new",
+        warnings=warnings,
+        search_id=search_id,
+        pending_boards=pending,
     )
 
 
@@ -342,9 +340,10 @@ async def analyze_job(
 ) -> JobAnalysisResponse:
     """Analyze job-candidate match using ATS scoring.
 
-    If a resume_id is provided, loads the resume and runs multi-factor
-    ATS scoring (skills, keywords, experience, education). Falls back to
-    placeholder scores when spaCy is not available or no resume is given.
+    If a resume_id is provided, loads the resume, runs the shared ATS engine
+    (skills, keywords, experience, education) and persists the overall score
+    as ``job.match_score``. Falls back to placeholder scores when spaCy is not
+    available or no resume is given.
 
     Args:
         db: Async database session.
@@ -368,9 +367,8 @@ async def analyze_job(
             skill_match=0.0,
             keyword_match=0.0,
             missing_skills=[],
-            suggestions=[
-                "Provide a resume_id to get accurate ATS scoring.",
-            ],
+            needs_resume=True,
+            suggestions=[NEEDS_RESUME_COPY],
         )
 
     # Load resume
@@ -390,54 +388,20 @@ async def analyze_job(
             keyword_match=0.0,
             missing_skills=[],
             suggestions=[
-                "Resume has no extracted text. Re-upload for analysis.",
+                "We could not read text from this resume. Please upload it again.",
             ],
         )
 
-    # Attempt ATS scoring with spaCy
+    # Shared ATS engine: cached spaCy pipeline + extracted candidate profile. CPU-bound, so it
+    # runs in a worker thread instead of blocking the event loop. Imported lazily so spaCy is
+    # not loaded at app start-up and a missing install degrades to the placeholder below.
     try:
-        import spacy
+        from app.core.ats.engine import score_resume_against_job
 
-        nlp = spacy.load("en_core_web_sm")
-        from app.core.ats.experience_analyzer import ExperienceAnalyzer
-        from app.core.ats.keyword_analyzer import KeywordAnalyzer
-        from app.core.ats.scorer import ResumeScorer
-        from app.core.ats.skill_matcher import SkillMatcher
-
-        skill_matcher = SkillMatcher(nlp)
-        keyword_analyzer = KeywordAnalyzer(nlp)
-        experience_analyzer = ExperienceAnalyzer(nlp)
-
-        scorer = ResumeScorer(
-            skill_matcher=skill_matcher,
-            keyword_analyzer=keyword_analyzer,
-            experience_analyzer=experience_analyzer,
-        )
-
-        job_description = job.description or ""
-        job_metadata: dict[str, Any] = {}
-        if job.skills_required and isinstance(job.skills_required, dict):
-            job_metadata["required_skills"] = job.skills_required.get(
-                "required", job.skills_required.get("skills", []),
-            )
-            job_metadata["preferred_skills"] = job.skills_required.get(
-                "preferred", [],
-            )
-
-        # Extract skills from resume text for candidate profile
-        detected_skills = list(skill_matcher.extract_skills(resume_text))
-        candidate_profile: dict[str, Any] = {
-            "skills": detected_skills,
-            "experience": [],
-            "education": [],
-        }
-
-        details = scorer.score_resume(
-            resume_text=resume_text,
-            job_description=job_description,
-            candidate_profile=candidate_profile,
-            job_metadata=job_metadata,
-        )
+        details = await asyncio.to_thread(score_resume_against_job, resume_text, job)
+        job.match_score = details.overall_score
+        await db.commit()
+        logger.info("job_analysis.scored", job_id=job.id, match_score=details.overall_score)
 
         return JobAnalysisResponse(
             job_id=job.id,
@@ -459,8 +423,5 @@ async def analyze_job(
             skill_match=0.0,
             keyword_match=0.0,
             missing_skills=[],
-            suggestions=[
-                "spaCy NLP model not available. Install with: "
-                "python -m spacy download en_core_web_sm",
-            ],
+            suggestions=["Match scoring is temporarily unavailable. Please try again later."],
         )
