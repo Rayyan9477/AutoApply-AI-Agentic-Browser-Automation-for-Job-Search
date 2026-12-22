@@ -38,6 +38,8 @@ _FUNNEL_STAGES = [
     ApplicationStatus.WITHDRAWN,
     # Its own stage: a simulated run (live apply off) is never counted as applied.
     ApplicationStatus.SIMULATED,
+    # Submitted but never confirmed: shown separately, never counted as applied.
+    ApplicationStatus.UNCONFIRMED,
 ]
 
 
@@ -70,7 +72,7 @@ async def get_dashboard_stats(db: AsyncSession) -> DashboardStats:
     avg_ats_result = await db.execute(
         select(func.avg(Application.ats_score)).where(Application.ats_score.isnot(None)),
     )
-    avg_ats = avg_ats_result.scalar() or 0.0
+    avg_ats = avg_ats_result.scalar()  # None when no application has been scored
 
     llm_cost_result = await db.execute(
         select(func.coalesce(func.sum(LLMUsage.cost_usd), 0.0)).where(
@@ -87,7 +89,7 @@ async def get_dashboard_stats(db: AsyncSession) -> DashboardStats:
         applications_interview=interview,
         applications_rejected=rejected,
         applications_offer=offer,
-        avg_ats_score=round(float(avg_ats), 3),
+        avg_ats_score=round(float(avg_ats), 3) if avg_ats is not None else None,
         total_llm_cost_usd=round(float(total_llm_cost), 4),
     )
 

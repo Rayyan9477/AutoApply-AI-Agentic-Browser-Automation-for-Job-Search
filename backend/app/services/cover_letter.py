@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.documents.generator import DocumentGenerator
-from app.core.exceptions import GenerationError, RecordNotFoundError
+from app.core.exceptions import AutoApplyError, RecordNotFoundError
 from app.core.llm.factory import build_llm_client_for_user
 from app.core.storage.documents import persist_generated_document
 from app.models.application import Application
@@ -31,8 +31,17 @@ async def generate_cover_letter(db: AsyncSession, application_id: str, user_id: 
     ).scalar_one_or_none()
     if app is None:
         raise RecordNotFoundError("Application", application_id)
-    if app.job is None or app.resume is None:
-        raise GenerationError("Application needs both a job and a resume for a cover letter")
+    if app.job is None:
+        raise AutoApplyError(
+            "This application has no job to write a cover letter for.",
+            code="COVER_LETTER_PRECONDITION",
+        )
+    if app.resume is None:
+        # An expected user state (resume deleted / never attached), not a server fault.
+        raise AutoApplyError(
+            "Add a résumé to this application before generating a cover letter.",
+            code="COVER_LETTER_PRECONDITION",
+        )
 
     llm = await build_llm_client_for_user(db, user_id)
     generator = DocumentGenerator(llm_client=llm)

@@ -9,12 +9,14 @@ Per-user DomainSkill rows (and their feedback) are removed too.
 from __future__ import annotations
 
 import structlog
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.storage import get_storage, keys
 from app.core.storage.service import StorageService
 from app.models.application import Application
+from app.models.email_verification_token import EmailVerificationToken
+from app.models.enums import ApplicationStatus
 from app.models.harness import (
     DomainSkill,
     RunDiagnosis,
@@ -22,11 +24,14 @@ from app.models.harness import (
     RunVerdict,
     SkillFeedback,
 )
+from app.models.invite_code import InviteCode
 from app.models.job import Job
 from app.models.llm_usage import LLMUsage
+from app.models.password_reset_token import PasswordResetToken
 from app.models.platform_session import PlatformSession
 from app.models.refresh_token import RefreshToken
 from app.models.resume import Resume
+from app.models.site_account import SiteAccount
 from app.models.user import User
 from app.models.user_credential import UserCredential
 from app.models.user_llm_config import UserLLMConfig
@@ -47,11 +52,34 @@ _OWNED_MODELS_IN_DELETE_ORDER = (
     Job,
     LLMUsage,
     UserCredential,
+    SiteAccount,
     UserLLMConfig,
     UserSettings,
     PlatformSession,
     RefreshToken,
 )
+
+
+_WITHDRAWN_FROM = (
+    ApplicationStatus.QUEUED,
+    ApplicationStatus.PENDING_REVIEW,
+    ApplicationStatus.APPROVED,
+)
+
+
+async def revoke_user_access(db: AsyncSession, user_id: str) -> None:
+    """Soft-delete side effects, applied IMMEDIATELY and WITHOUT committing (the caller's
+    transaction commits them together with ``deleted_at``): drop stored credentials/LLM keys and
+    platform sessions, and withdraw not-yet-running applications so nothing is submitted later."""
+    skip = {"skip_tenant_filter": True}
+    for model in (UserCredential, UserLLMConfig, PlatformSession):
+        await db.execute(delete(model).where(model.user_id == user_id).execution_options(**skip))
+    await db.execute(
+        update(Application)
+        .where(Application.user_id == user_id, Application.status.in_(_WITHDRAWN_FROM))
+        .values(status=ApplicationStatus.WITHDRAWN)
+        .execution_options(synchronize_session=False, **skip)
+    )
 
 
 async def delete_user_data(db: AsyncSession, user_id: str) -> dict[str, int]:
@@ -84,6 +112,42 @@ async def delete_user_data(db: AsyncSession, user_id: str) -> dict[str, int]:
             delete(model).where(model.user_id == user_id).execution_options(skip_tenant_filter=True)
         )
         rows_deleted += result.rowcount or 0
+    # Non-tenant tables holding PII or user-scoped tokens (no FK-cascade reliance on SQLite).
+    for token_model in (EmailVerificationToken, PasswordResetToken):
+        result = await db.execute(delete(token_model).where(token_model.user_id == user_id))
+        rows_deleted += result.rowcount or 0
+    # Invite codes are global rows that may be bound to this user's email: clear that PII
+    # (the code itself stays for audit/accounting).
+    user_row = (
+        await db.execute(
+            select(User.email, User.invited_by_code_id)
+            .where(User.id == user_id)
+            .execution_options(skip_tenant_filter=True)
+        )
+    ).first()
+    if user_row is not None:
+        email = (user_row.email or "").strip().lower()
+        # Match by email (case-insensitive) AND by the invite this user actually redeemed, so a
+        # normalisation mismatch (SQL lower() only folds ASCII) can never leave the PII behind.
+        # ``note`` is admin free text that typically names the invitee; it is only cleared on
+        # invites bound to one email (a shared multi-use invite's note is not this user's PII).
+        conditions = []
+        if email:
+            conditions.append(func.lower(InviteCode.bound_email) == email)
+        if user_row.invited_by_code_id:
+            conditions.append(
+                and_(
+                    InviteCode.id == user_row.invited_by_code_id,
+                    InviteCode.bound_email.is_not(None),
+                )
+            )
+        if conditions:
+            await db.execute(
+                update(InviteCode)
+                .where(or_(*conditions))
+                .values(bound_email=None, note=None)
+                .execution_options(synchronize_session=False)
+            )
     await db.execute(delete(User).where(User.id == user_id))
     await db.commit()
 
