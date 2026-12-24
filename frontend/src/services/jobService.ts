@@ -2,6 +2,7 @@ import api from './api';
 import type {
   Job,
   JobSearchRequest,
+  ManualJobRequest,
   JobListResponse,
   JobSearchResponse,
   JobAnalysisResponse,
@@ -37,6 +38,12 @@ export async function listJobs(
   const params: Record<string, string | number> = { page, page_size: pageSize };
   if (status) params['status'] = status;
   const { data } = await api.get<JobListResponse>('/jobs/', { params });
+  return data;
+}
+
+/** Add a job the user pasted in by hand (`platform` comes back as `manual`). */
+export async function createManualJob(request: ManualJobRequest): Promise<Job> {
+  const { data } = await api.post<Job>('/jobs/manual', request);
   return data;
 }
 

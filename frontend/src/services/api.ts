@@ -1,6 +1,16 @@
 import axios, { type InternalAxiosRequestConfig } from 'axios';
 import type { ApiError } from '@/types/api';
+import { GENERIC_ERROR_DETAIL, parseValidationDetail } from '@/lib/errors';
+import { resetUserClientState } from '@/lib/session';
 import { useAuthStore } from '@/store/useAuthStore';
+
+/**
+ * Timeout for LLM-heavy routes (resume generate/optimize/score, cover letter). Sits just above
+ * CloudFront's 60 s origin read timeout, so the edge's 504 (not a client abort) is what users see.
+ */
+export const LLM_TIMEOUT_MS = 65_000;
+
+const SLOW_MESSAGE = 'This took too long to complete. Please try again in a moment.';
 
 /** Pre-configured Axios instance pointing at the backend API. */
 const api = axios.create({
@@ -23,11 +33,38 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
+/** Read a Blob via FileReader (jsdom's Blob has no `.text()`). */
+function readBlobText(blob: Blob): Promise<string> {
+  if (typeof blob.text === 'function') return blob.text();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsText(blob);
+  });
+}
+
+/**
+ * The error body as an object. Requests made with `responseType: 'blob'` deliver error bodies
+ * as a Blob, so parse its JSON; anything unparseable yields `{}` (generic message).
+ */
+async function errorBody(raw: unknown): Promise<Record<string, unknown>> {
+  let value = raw;
+  if (typeof Blob !== 'undefined' && value instanceof Blob) {
+    try {
+      value = JSON.parse(await readBlobText(value));
+    } catch {
+      return {};
+    }
+  }
+  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
+}
+
 type RetriableConfig = InternalAxiosRequestConfig & { _retried?: boolean };
 
 /** Requests to these paths must never trigger a refresh-retry (they ARE the auth flow). */
 const isAuthEntry = (url: string): boolean =>
-  /\/auth\/(login|register|refresh|forgot-password|reset-password)/.test(url);
+  /\/auth\/(login|register|refresh|forgot-password|reset-password|verify-email|resend-verification)/.test(url);
 
 // Single-flight refresh: concurrent 401s (and concurrent boot refreshes — React StrictMode's
 // dev double-invoke, or several tabs) share ONE `/auth/refresh` call so we don't stampede the
@@ -61,8 +98,10 @@ api.interceptors.response.use(
   (response) => response,
   async (error: unknown) => {
     if (!axios.isAxiosError(error) || !error.response) {
+      const timedOut =
+        axios.isAxiosError(error) && (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT');
       const fallback: ApiError = {
-        detail: 'Network error. Please check your connection.',
+        detail: timedOut ? SLOW_MESSAGE : 'Network error. Please check your connection.',
         status_code: 0,
       };
       return Promise.reject(fallback);
@@ -75,22 +114,38 @@ api.interceptors.response.use(
     if (status === 401 && original && !isAuthEntry(url)) {
       if (!original._retried) {
         original._retried = true;
+        let token: string | undefined;
         try {
-          const token = await refreshAccessToken();
-          original.headers['Authorization'] = `Bearer ${token}`;
-          return await api(original);
+          token = await refreshAccessToken();
         } catch {
-          useAuthStore.getState().clear();
+          // Refresh failed: fall through to de-authenticate below.
         }
-      } else {
-        useAuthStore.getState().clear();
+        if (token !== undefined) {
+          original.headers['Authorization'] = `Bearer ${token}`;
+          // Only the refresh is guarded. A replay failure (409, 500, ...) has already been
+          // normalized by this interceptor and must reach the caller as-is, without a logout.
+          // A replay that is still 401 re-enters here with `_retried` set and de-authenticates.
+          return api(original);
+        }
       }
+      resetUserClientState();
+      useAuthStore.getState().clear();
     }
 
-    const data = error.response.data as Record<string, unknown>;
+    const data = await errorBody(error.response.data);
+    const validation = status === 422 ? parseValidationDetail(data['detail']) : null;
     const apiError: ApiError = {
-      detail: typeof data['detail'] === 'string' ? data['detail'] : 'An unexpected error occurred',
+      detail:
+        typeof data['detail'] === 'string'
+          ? data['detail']
+          : validation?.message
+            ? validation.message
+            : status === 504
+            ? SLOW_MESSAGE
+            : GENERIC_ERROR_DETAIL,
       status_code: status,
+      fields: validation && Object.keys(validation.fields).length > 0 ? validation.fields : undefined,
+      code: typeof data['code'] === 'string' ? data['code'] : undefined,
       trace_id: typeof data['trace_id'] === 'string' ? data['trace_id'] : undefined,
     };
     return Promise.reject(apiError);

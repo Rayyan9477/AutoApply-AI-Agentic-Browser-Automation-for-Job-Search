@@ -1,6 +1,8 @@
-import api from './api';
+import api, { LLM_TIMEOUT_MS } from './api';
+import { saveBlob } from '@/lib/download';
 import type {
   Resume,
+  ResumeDetailResponse,
   ResumeUploadResponse,
   ResumeScoreResponse,
   ResumeGenerateRequest,
@@ -24,8 +26,8 @@ export async function listResumes(): Promise<ResumeListResponse> {
 }
 
 /** Get a single resume by ID. */
-export async function getResume(resumeId: string): Promise<Resume> {
-  const { data } = await api.get<Resume>(`/resumes/${resumeId}`);
+export async function getResume(resumeId: string): Promise<ResumeDetailResponse> {
+  const { data } = await api.get<ResumeDetailResponse>(`/resumes/${resumeId}`);
   return data;
 }
 
@@ -36,7 +38,9 @@ export async function deleteResume(resumeId: string): Promise<void> {
 
 /** Generate a job-tailored resume from a base resume. */
 export async function generateResume(request: ResumeGenerateRequest): Promise<Resume> {
-  const { data } = await api.post<Resume>('/resumes/generate', request);
+  const { data } = await api.post<Resume>('/resumes/generate', request, {
+    timeout: LLM_TIMEOUT_MS,
+  });
   return data;
 }
 
@@ -47,13 +51,15 @@ export async function scoreResume(
 ): Promise<ResumeScoreResponse> {
   const { data } = await api.post<ResumeScoreResponse>(`/resumes/${resumeId}/score`, {
     job_id: jobId,
-  });
+  }, { timeout: LLM_TIMEOUT_MS });
   return data;
 }
 
 /** Optimize a resume for ATS keyword matching. */
 export async function optimizeResume(resumeId: string): Promise<Resume> {
-  const { data } = await api.post<Resume>(`/resumes/${resumeId}/optimize`);
+  const { data } = await api.post<Resume>(`/resumes/${resumeId}/optimize`, undefined, {
+    timeout: LLM_TIMEOUT_MS,
+  });
   return data;
 }
 
@@ -71,15 +77,7 @@ export async function downloadResumeFile(
     params: { format },
     responseType: 'blob',
   });
-  const url = URL.createObjectURL(data);
-  try {
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${name}.${format}`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+  // Uploaded résumés are named after the file ("dana_resume.docx"): do not append the extension twice.
+  const filename = name.toLowerCase().endsWith(`.${format}`) ? name : `${name}.${format}`;
+  saveBlob(data, filename);
 }

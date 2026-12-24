@@ -4,6 +4,8 @@ export interface ApiError {
   status_code: number;
   /** Machine-readable error code from the backend (e.g. `LLM_BUDGET_EXCEEDED`). */
   code?: string;
+  /** Per-field messages when the server returned a 422 validation array. */
+  fields?: Record<string, string>;
   trace_id?: string;
 }
 

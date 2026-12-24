@@ -16,11 +16,20 @@ interface UiState {
   setPaletteOpen: (v: boolean) => void;
 }
 
+/** The OS colour scheme, used until the user picks a theme (persisted choices win). */
+function systemTheme(): Theme {
+  try {
+    return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
 /** UI/presentation state: theme, density, sidebar. Persisted so the choice survives reloads. */
 export const useUiStore = create<UiState>()(
   persist(
     (set) => ({
-      theme: 'dark',
+      theme: systemTheme(),
       density: 'comfortable',
       sidebarCollapsed: false,
       paletteOpen: false,
