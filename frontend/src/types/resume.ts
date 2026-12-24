@@ -12,12 +12,23 @@ export interface Resume {
   has_pdf: boolean;
   has_docx: boolean;
   ats_score: number | null;
+  /** Whether the uploaded file was parsed into structured data. Absent on older records. */
+  parse_status?: ParseStatus;
+  /** Why parsing failed (user-safe text) when `parse_status` is 'failed'. */
+  parse_error?: string | null;
+  /** Extracted résumé text. Returned by `GET /resumes/{id}`; absent on list responses. */
+  content_text?: string | null;
   created_at: string;
   updated_at: string;
 }
 
+export type ParseStatus = 'ok' | 'failed' | 'pending';
+
 /** Alias matching the backend schema name `ResumeResponse`. */
 export type ResumeResponse = Resume;
+
+/** `GET /resumes/{id}`: the list shape plus the extracted text. */
+export type ResumeDetailResponse = Resume & { content_text: string | null };
 
 /** Response after uploading a resume file. */
 export interface ResumeUploadResponse {

@@ -37,6 +37,15 @@ export interface JobSearchRequest {
   limit?: number;
 }
 
+/** Request body for `POST /jobs/manual`. The URL is stored but never fetched. */
+export interface ManualJobRequest {
+  title: string;
+  company: string;
+  description: string;
+  url?: string;
+  location?: string;
+}
+
 /** Paginated list of job listings. */
 export interface JobListResponse extends PaginatedResponse<Job> {
   warnings?: string[];
@@ -75,4 +84,5 @@ export interface JobAnalysisResponse {
   keyword_match: number;
   missing_skills: string[];
   suggestions: string[];
+  needs_resume?: boolean;
 }
