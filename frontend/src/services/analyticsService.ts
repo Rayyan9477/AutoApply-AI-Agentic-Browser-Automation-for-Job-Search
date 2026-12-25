@@ -4,6 +4,7 @@ import type {
   ApplicationFunnelData,
   ATSScoreDistribution,
   LLMUsageStats,
+  LLMBudgetStatus,
   TimelineEntry,
 } from '@/types/analytics';
 
@@ -34,5 +35,11 @@ export async function getLLMUsage(): Promise<LLMUsageStats[]> {
 /** Get daily activity timeline. */
 export async function getTimeline(): Promise<TimelineEntry[]> {
   const { data } = await api.get<TimelineEntry[]>('/analytics/timeline');
+  return data;
+}
+
+/** Get the month-to-date LLM budget status. */
+export async function getLLMBudget(): Promise<LLMBudgetStatus> {
+  const { data } = await api.get<LLMBudgetStatus>('/analytics/llm-budget');
   return data;
 }

@@ -1,11 +1,19 @@
 import { useState } from 'react';
 
+import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { useMediaQuery } from '@/components/ui/useMediaQuery';
 import Icon from '@/components/ui/Icon';
+import LLMDisclosure from '@/components/common/LLMDisclosure';
+import ResumeDropzone from '@/components/resumes/ResumeDropzone';
 import ResumeCard from '@/components/resumes/ResumeCard';
 import ResumePreviewPanel from '@/components/resumes/ResumePreviewPanel';
-import { useResumes, useUploadResume, useOptimizeResume, useGenerateResume, useScoreResume } from '@/hooks/useResumes';
+import { useResumes, useOptimizeResume, useGenerateResume, useScoreResume, useDeleteResume } from '@/hooks/useResumes';
+import Modal from '@/components/ui/Modal';
+import ResumeTextModal from '@/components/resumes/ResumeTextModal';
 import { useJobs } from '@/hooks/useJobs';
 import { downloadResumeFile } from '@/services/resumeService';
+import { errorDetail } from '@/lib/errors';
+import { useMutationError } from '@/hooks/useMutationError';
 import { useAppStore } from '@/store/useAppStore';
 import type { Resume, ResumeScoreResponse } from '@/types/resume';
 
@@ -15,13 +23,19 @@ const card: React.CSSProperties = {
 const notice: React.CSSProperties = { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, padding: '30px 20px', color: 'var(--text-3)', font: '500 12.5px/1.4 var(--font)', textAlign: 'center' };
 
 export default function ResumesPage() {
+  useDocumentTitle('Résumés');
+  // Below 900px the preview panel stacks under the list instead of sitting in a 336px side column.
+  const stacked = useMediaQuery('(max-width: 900px)');
   const notify = useAppStore((s) => s.showNotification);
+  const onMutationError = useMutationError();
   const { data, isLoading, isError } = useResumes();
   const { data: jobData } = useJobs(1, 50);
-  const upload = useUploadResume();
   const optimize = useOptimizeResume();
   const generate = useGenerateResume();
   const score = useScoreResume();
+  const remove = useDeleteResume();
+  const [pendingDelete, setPendingDelete] = useState<Resume | null>(null);
+  const [textOpen, setTextOpen] = useState(false);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [targetJobId, setTargetJobId] = useState('');
@@ -32,30 +46,36 @@ export default function ResumesPage() {
   const selected = resumes.find((r) => r.id === selectedId) ?? resumes[0] ?? null;
   const baseResumeId = resumes.find((r) => r.type === 'base')?.id ?? resumes[0]?.id ?? null;
 
-  const onUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    upload.mutate(file, {
-      onSuccess: () => notify(`Uploaded · ${file.name}`, 'success'),
-      onError: () => notify('Upload failed — supported: PDF, DOCX', 'error'),
-    });
-    e.target.value = '';
-  };
-
   const onSelect = (r: Resume) => { setSelectedId(r.id); setScoreResult(null); };
 
   const onOptimize = (r: Resume) =>
     optimize.mutate(r.id, {
       onSuccess: () => notify(`Optimized · ${r.name}`, 'success'),
-      onError: () => notify('Could not optimize this résumé', 'error'),
+      onError: (err) => onMutationError(err, 'Could not optimize this résumé'),
     });
 
   const onDownload = async (r: Resume, format: 'pdf' | 'docx') => {
     try {
       await downloadResumeFile(r.id, format, r.name);
-    } catch {
-      notify('Could not download the résumé', 'error');
+    } catch (err) {
+      notify(errorDetail(err, 'Could not download the résumé'), 'error');
     }
+  };
+
+  const confirmDelete = () => {
+    const target = pendingDelete;
+    if (!target) return;
+    remove.mutate(target.id, {
+      onSuccess: () => {
+        notify(`Deleted · ${target.name}`, 'success');
+        if (selected?.id === target.id) { setSelectedId(null); setScoreResult(null); }
+        setPendingDelete(null);
+      },
+      onError: (err) => {
+        setPendingDelete(null);
+        notify(errorDetail(err, 'Could not delete this résumé'), 'error');
+      },
+    });
   };
 
   const onScore = () => {
@@ -64,7 +84,7 @@ export default function ResumesPage() {
       { resumeId: selected.id, jobId: targetJobId },
       {
         onSuccess: (res) => { setScoreResult(res); notify('Scored against the selected job', 'success'); },
-        onError: () => notify('Could not score this résumé', 'error'),
+        onError: (err) => onMutationError(err, 'Could not score this résumé'),
       },
     );
   };
@@ -79,7 +99,7 @@ export default function ResumesPage() {
       { base_resume_id: baseResumeId, job_id: targetJobId },
       {
         onSuccess: () => notify('Tailored résumé generated', 'success'),
-        onError: () => notify('Could not generate the résumé', 'error'),
+        onError: (err) => onMutationError(err, 'Could not generate the résumé'),
       },
     );
   };
@@ -89,7 +109,7 @@ export default function ResumesPage() {
       <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap', marginBottom: 18 }}>
         <div>
           <h1 style={{ margin: 0, font: '800 24px/1.1 var(--font)', letterSpacing: '-.03em' }}>Résumés</h1>
-          <p style={{ margin: '6px 0 0', font: '500 13px/1.4 var(--font)', color: 'var(--text-3)' }}>Your base résumé plus every tailored and optimized variant the agent has generated.</p>
+          <p style={{ margin: '6px 0 0', font: '500 13px/1.4 var(--font)', color: 'var(--text-3)' }}>Your base résumé plus tailored and optimized versions for specific roles.</p>
         </div>
         <button
           onClick={onGenerate}
@@ -116,18 +136,12 @@ export default function ResumesPage() {
           ))}
         </div>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 336px', gap: 16, alignItems: 'start' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: stacked ? 'minmax(0,1fr)' : 'minmax(0,1fr) 336px', gap: 16, alignItems: 'start' }}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
-            {/* Upload dropzone */}
-            <label style={{ ...card, border: '1px dashed var(--border-2)', padding: 22, display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: 11, cursor: 'pointer' }}>
-              <span style={{ width: 46, height: 46, borderRadius: 12, background: 'var(--accent-soft)', border: '1px solid var(--accent-line)', display: 'grid', placeItems: 'center', color: 'var(--accent)' }}><Icon name="upload" size={20} /></span>
-              <span>
-                <span style={{ display: 'block', font: '700 13.5px/1.2 var(--font)', color: 'var(--text)' }}>Drag &amp; drop a résumé</span>
-                <span style={{ display: 'block', font: '500 12px/1.4 var(--font)', color: 'var(--text-3)', marginTop: 4 }}>PDF or DOCX · we parse skills and sections automatically</span>
-              </span>
-              <span style={{ height: 34, padding: '0 16px', display: 'inline-flex', alignItems: 'center', borderRadius: 'var(--r-md)', background: 'var(--surface-2)', border: '1px solid var(--border)', color: 'var(--text)', font: '700 12px/1 var(--font)' }}>{upload.isPending ? 'Uploading…' : 'Browse files'}</span>
-              <input type="file" accept=".pdf,.docx,.doc" aria-label="Upload résumé" onChange={onUpload} style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }} />
-            </label>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <ResumeDropzone />
+              <LLMDisclosure />
+            </div>
 
             {resumes.length === 0 ? (
               <div style={{ ...card, ...notice, flexDirection: 'column', gap: 8, padding: '40px 20px' }}>
@@ -151,6 +165,7 @@ export default function ResumesPage() {
                       onSelect={() => onSelect(r)}
                       onOptimize={() => onOptimize(r)}
                       onDownload={() => onDownload(r, r.has_pdf ? 'pdf' : 'docx')}
+                      onDelete={() => setPendingDelete(r)}
                       optimizing={optimize.isPending}
                     />
                   ))}
@@ -175,10 +190,28 @@ export default function ResumesPage() {
               onSelectJob={setTargetJobId}
               onScore={onScore}
               onDownload={(fmt) => onDownload(selected, fmt)}
+              onViewText={() => setTextOpen(true)}
+              onDelete={() => setPendingDelete(selected)}
             />
           )}
         </div>
       )}
+
+      <ResumeTextModal resumeId={selected?.id ?? null} open={textOpen && selected != null} onClose={() => setTextOpen(false)} />
+      <Modal
+        open={pendingDelete != null}
+        onClose={() => setPendingDelete(null)}
+        title="Delete this résumé?"
+        description={pendingDelete ? `“${pendingDelete.name}” and its generated files will be permanently removed. Applications that used this résumé keep their history but lose the link to it.` : undefined}
+        footer={
+          <>
+            <button type="button" onClick={() => setPendingDelete(null)} style={{ height: 36, padding: '0 14px', borderRadius: 'var(--r-md)', background: 'transparent', border: '1px solid var(--border-2)', color: 'var(--text-2)', font: '700 12.5px/1 var(--font)', cursor: 'pointer' }}>Cancel</button>
+            <button type="button" onClick={confirmDelete} disabled={remove.isPending} style={{ height: 36, padding: '0 14px', borderRadius: 'var(--r-md)', background: 'var(--rejected)', border: '1px solid var(--rejected)', color: 'var(--on-failed)', font: '700 12.5px/1 var(--font)', cursor: 'pointer' }}>{remove.isPending ? 'Deleting…' : 'Delete'}</button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, font: '500 13px/1.5 var(--font)', color: 'var(--text-3)' }}>This cannot be undone.</p>
+      </Modal>
     </div>
   );
 }

@@ -1,9 +1,11 @@
-import { useState, type FormEvent } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 
 import { AuthShell, AuthField } from '@/components/auth/AuthShell';
 import { AuthNotice } from '@/components/auth/AuthNotice';
 import { authService } from '@/services/authService';
+import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { errorDetail, validationDetail } from '@/lib/errors';
 import type { ApiError } from '@/types/api';
 
 const signInLink = (
@@ -20,21 +22,35 @@ const signInLink = (
  * On success it shows a confirmation linking back to sign-in; all sessions were revoked server-side.
  */
 export default function ResetPasswordPage() {
+  useDocumentTitle('Reset password');
+  const location = useLocation();
   const [params] = useSearchParams();
-  const token = params.get('token');
+  // Emailed links carry the token in the URL fragment (#token=...); fall back to ?token for old emails.
+  const [token] = useState<string | null>(
+    () => new URLSearchParams(location.hash.replace(/^#/, '')).get('token') || params.get('token'),
+  );
+
+  // Never leave the token in the address bar (history, screenshots, referrers).
+  useEffect(() => {
+    if (window.location.hash || window.location.search.includes('token=')) {
+      window.history.replaceState(window.history.state, '', window.location.pathname);
+    }
+  }, []);
 
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [done, setDone] = useState(false);
+  const [invalid, setInvalid] = useState(false);
+  const [fieldError, setFieldError] = useState<string | undefined>();
 
-  if (!token) {
+  if (!token || invalid) {
     return (
       <AuthNotice
         icon="alert"
-        title="Invalid reset link"
-        body="This password-reset link is invalid or missing its token. Request a new one to continue."
+        title={invalid ? 'This link is no longer valid' : 'Invalid reset link'}
+        body={invalid ? 'Password-reset links expire and work only once. Request a new one to continue.' : 'This password-reset link is invalid or missing its token. Request a new one to continue.'}
         footer={
           <Link to="/forgot-password" style={{ color: 'var(--accent)', fontWeight: 700, textDecoration: 'none' }}>
             Request a new link
@@ -58,6 +74,7 @@ export default function ResetPasswordPage() {
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    setFieldError(undefined);
     if (password !== confirm) {
       setError("Passwords don't match.");
       return;
@@ -67,7 +84,16 @@ export default function ResetPasswordPage() {
       await authService.resetPassword(token, password);
       setDone(true);
     } catch (err) {
-      setError((err as ApiError).detail ?? 'Could not reset your password. Please try again.');
+      const status = (err as Partial<ApiError> | null)?.status_code;
+      const fields = validationDetail(err);
+      const pwMessage = fields.password ?? fields.new_password;
+      if (status === 400 || status === 401) {
+        setInvalid(true); // used, expired or unknown token: the form can never succeed
+      } else if (pwMessage) {
+        setFieldError(pwMessage);
+      } else {
+        setError(errorDetail(err, 'Could not reset your password. Please try again.'));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -97,6 +123,8 @@ export default function ResetPasswordPage() {
         value={password}
         onChange={(e) => setPassword(e.target.value)}
         autoComplete="new-password"
+        error={fieldError}
+        hint="At least 8 characters."
         required
       />
       <AuthField
