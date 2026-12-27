@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.core.documents.parser import ParsedResume
 from app.core.exceptions import RecordNotFoundError
 from app.models.job import Job
 from app.models.resume import Resume
@@ -98,13 +99,38 @@ class TestScoreResume:
         assert 0.0 <= result.keyword_score <= 1.0
 
 
+def _docx_bytes() -> bytes:
+    import io
+
+    from docx import Document
+
+    doc = Document()
+    doc.add_paragraph("Python developer with FastAPI experience")
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+_PARSED = ParsedResume(
+    raw_text="fake pdf content here with enough words to count",
+    file_path="x.pdf",
+    file_format="pdf",
+    word_count=9,
+)
+
+
 class TestUploadResume:
     async def test_upload_resume_creates_record(self, db_session, tmp_path):
         mock_file = MagicMock()
         mock_file.filename = "my_resume.pdf"
-        mock_file.read = AsyncMock(return_value=b"fake pdf content here with enough words to count")
+        mock_file.read = AsyncMock(
+            return_value=b"%PDF-1.4 fake pdf content here with enough words to count"
+        )
 
-        with patch.object(resume_service, "UPLOAD_DIR", tmp_path):
+        with (
+            patch.object(resume_service, "UPLOAD_DIR", tmp_path),
+            patch.object(resume_service._parser, "parse", AsyncMock(return_value=_PARSED)),
+        ):
             result = await resume_service.upload_resume(db_session, mock_file, TEST_USER_ID)
 
         assert result.name == "my_resume.pdf"
@@ -115,7 +141,7 @@ class TestUploadResume:
     async def test_upload_docx_sets_correct_format(self, db_session, tmp_path):
         mock_file = MagicMock()
         mock_file.filename = "resume.docx"
-        mock_file.read = AsyncMock(return_value=b"fake docx content")
+        mock_file.read = AsyncMock(return_value=_docx_bytes())
 
         with patch.object(resume_service, "UPLOAD_DIR", tmp_path):
             result = await resume_service.upload_resume(db_session, mock_file, TEST_USER_ID)
@@ -125,9 +151,12 @@ class TestUploadResume:
     async def test_upload_with_no_filename(self, db_session, tmp_path):
         mock_file = MagicMock()
         mock_file.filename = None
-        mock_file.read = AsyncMock(return_value=b"content")
+        mock_file.read = AsyncMock(return_value=b"%PDF-1.4 content")
 
-        with patch.object(resume_service, "UPLOAD_DIR", tmp_path):
+        with (
+            patch.object(resume_service, "UPLOAD_DIR", tmp_path),
+            patch.object(resume_service._parser, "parse", AsyncMock(return_value=_PARSED)),
+        ):
             result = await resume_service.upload_resume(db_session, mock_file, TEST_USER_ID)
 
         assert result.name == "Untitled Resume"
@@ -138,3 +167,131 @@ class TestGetResumeNotFound:
     async def test_get_resume_not_found(self, db_session):
         with pytest.raises(RecordNotFoundError):
             await resume_service.get_resume(db_session, "nonexistent_id")
+
+
+class TestOptimizeResume:
+    async def test_optimize_persists_pre_optimization_score_on_source(
+        self, db_session, sample_job_data
+    ):
+        """GAP-005: the SOURCE resume durably carries the 'before' ATS score."""
+        from app.core.llm.prompts.resume_tailor import TailoredResumeData
+
+        source = Resume(
+            user_id=TEST_USER_ID,
+            name="Parsed Resume",
+            type="base",
+            template_id="modern",
+            content_text="Experienced Python developer with FastAPI and PostgreSQL skills",
+        )
+        db_session.add(source)
+        await db_session.commit()
+        await db_session.refresh(source)
+        job = await _create_job(db_session, sample_job_data)
+
+        # The score optimize_resume computes for the source before rewriting.
+        expected = (
+            await resume_service.score_resume(
+                db_session, source.id, ResumeScoreRequest(job_id=job.id)
+            )
+        ).overall_score
+        assert expected > 0.0  # sanity: resume text matches job skills
+
+        llm = MagicMock()
+        llm.complete_with_structured_output = AsyncMock(
+            return_value=TailoredResumeData(name="Jane Doe")
+        )
+        fake_gen = MagicMock()
+        fake_gen.generate_resume = AsyncMock(
+            return_value=MagicMock(pdf_path="/tmp/x.pdf", docx_path="/tmp/x.docx")
+        )
+        with (
+            patch.object(
+                resume_service, "build_llm_client_for_user", new=AsyncMock(return_value=llm)
+            ),
+            patch.object(resume_service, "DocumentGenerator", return_value=fake_gen),
+            patch.object(
+                resume_service,
+                "persist_generated_document",
+                new=AsyncMock(return_value=("users/u/resumes/x.pdf", "users/u/resumes/x.docx")),
+            ),
+        ):
+            result = await resume_service.optimize_resume(
+                db_session, source.id, TEST_USER_ID, job.id
+            )
+
+        assert result.base_resume_id == source.id
+        await db_session.refresh(source)
+        assert source.ats_score == expected
+
+
+class TestResumeCapLock:
+    async def test_user_lock_taken_once_before_count(self, db_session, tmp_path):
+        calls: list[str] = []
+        real = resume_service._lock_user_for_cap
+
+        async def _spy(db, user_id):
+            calls.append(user_id)
+            await real(db, user_id)
+
+        mock_file = MagicMock()
+        mock_file.filename = "r.pdf"
+        mock_file.read = AsyncMock(return_value=b"%PDF-1.4 fake pdf content here")
+        with (
+            patch.object(resume_service, "UPLOAD_DIR", tmp_path),
+            patch.object(resume_service._parser, "parse", AsyncMock(return_value=_PARSED)),
+            patch.object(resume_service, "_lock_user_for_cap", _spy),
+        ):
+            await resume_service.upload_resume(db_session, mock_file, TEST_USER_ID)
+        assert calls == [TEST_USER_ID]
+
+
+class TestResumeCapLockScope:
+    async def test_lock_emits_no_key_update_on_postgres(self):
+        from sqlalchemy.dialects import postgresql
+
+        captured: list = []
+
+        class _Bind:
+            class dialect:  # noqa: N801
+                name = "postgresql"
+
+        class _Db:
+            def get_bind(self):
+                return _Bind()
+
+            async def execute(self, stmt):
+                captured.append(stmt)
+
+        await resume_service._lock_user_for_cap(_Db(), "u1")
+        sql = str(captured[0].compile(dialect=postgresql.dialect()))
+        assert "FOR NO KEY UPDATE" in sql
+
+    async def test_lock_not_held_across_parse_and_storage(self, db_session, tmp_path):
+        events: list[str] = []
+        real = resume_service._lock_user_for_cap
+
+        async def _spy_lock(db, user_id):
+            events.append("lock")
+            await real(db, user_id)
+
+        async def _parse(path):
+            events.append("parse")
+            return _PARSED
+
+        fake_store = MagicMock()
+
+        async def _put(*a, **k):
+            events.append("put")
+
+        fake_store.put = _put
+        mock_file = MagicMock()
+        mock_file.filename = "r.pdf"
+        mock_file.read = AsyncMock(return_value=b"%PDF-1.4 fake pdf content here")
+        with (
+            patch.object(resume_service, "UPLOAD_DIR", tmp_path),
+            patch.object(resume_service._parser, "parse", _parse),
+            patch.object(resume_service, "_lock_user_for_cap", _spy_lock),
+            patch.object(resume_service, "StorageService", return_value=fake_store),
+        ):
+            await resume_service.upload_resume(db_session, mock_file, TEST_USER_ID)
+        assert events == ["parse", "put", "lock"]

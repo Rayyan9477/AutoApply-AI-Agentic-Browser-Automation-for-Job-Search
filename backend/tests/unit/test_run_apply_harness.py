@@ -1,9 +1,10 @@
-"""Phase 2/3: run_apply harness wiring — trajectory persistence, review enqueue, review task.
+"""run_apply harness wiring: trajectory persistence, review enqueue, crash/cancel handling.
 
-The browser is fully mocked (build_apply_agent returns a fake agent whose run() yields a
-FakeHistory); this exercises the orchestration/observation/enqueue path without a browser.
+The engine is a fake (``apply_support.Seams``); no browser and no LLM. ``TestReviewTask`` covers
+the review job itself.
 """
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,175 +12,181 @@ from sqlalchemy import select
 
 from app.core.automation.runtime import apply as apply_mod
 from app.core.harness import record
-from app.models.application import Application
+from app.models.enums import ApplicationStatus, FailureClass
 from app.models.harness import RunTrajectory
-from app.models.job import Job
-from app.models.resume import Resume
 from app.models.user import User
-from app.workers import tasks
+from app.workers import review as review_mod
 from tests.conftest import TEST_USER_ID
-from tests.unit.test_observe import FakeHistory
+from tests.unit.apply_support import Seams, SessionCM, confirmed, errored, seed
+
+_SessionCM = SessionCM  # re-exported for the worker tests that route their sessions the same way
 
 
-async def _seed_app(db) -> Application:
-    db.add(User(id=TEST_USER_ID, email="u@x.com", hashed_password="x"))
-    job = Job(
-        user_id=TEST_USER_ID, platform="linkedin", platform_job_id="j1",
-        title="t", company="c", url="https://x",
-    )
-    db.add(job)
-    await db.flush()
-    resume = Resume(
-        user_id=TEST_USER_ID, name="r", type="base", template_id="modern",
-        file_path_pdf="/tmp/r.pdf",
-    )
-    db.add(resume)
-    await db.flush()
-    app = Application(
-        user_id=TEST_USER_ID, job_id=job.id, resume_id=resume.id,
-        status="applying", apply_mode="autonomous",
-    )
-    db.add(app)
-    await db.commit()
-    await db.refresh(app)
-    return app
+async def _seed_app(db):
+    return await seed(db)
 
 
-class _SessionCM:
-    """Async-context-manager stand-in that yields the test session (for the dedicated
-    observability session opened inside _record_and_review)."""
-
-    def __init__(self, db):
-        self._db = db
-
-    async def __aenter__(self):
-        return self._db
-
-    async def __aexit__(self, *exc):
-        return False
-
-
-def _mock_browser(db, history=None, *, run_side_effect=None):
-    """Patch the browser-use seams so run_apply drives a fake agent, and route the
-    dedicated trajectory session back to the test session so it's observable."""
-    store = MagicMock()
-    store.load_session_cookies = AsyncMock(return_value={"cookies": [], "origins": []})
-    store.get_llm_key = AsyncMock(return_value="sk-test")
-    fake_agent = MagicMock()
-    if run_side_effect is not None:
-        fake_agent.run = AsyncMock(side_effect=run_side_effect)
-    else:
-        fake_agent.run = AsyncMock(return_value=history)
-    # The resume is materialized from storage to a temp path for the browser.
-    storage_service = MagicMock(
-        return_value=MagicMock(materialize_to_temp=AsyncMock(return_value="/tmp/resume.pdf"))
-    )
-    return patch.multiple(
-        apply_mod,
-        CredentialStore=MagicMock(return_value=store),
-        build_browser_profile=MagicMock(return_value=MagicMock()),
-        build_apply_llm=MagicMock(return_value=MagicMock()),
-        build_apply_agent=MagicMock(return_value=fake_agent),
-        StorageService=storage_service,
-        async_session_factory=lambda: _SessionCM(db),
-    )
-
-
-class _RaisingStructured(FakeHistory):
-    """A history whose structured_output property raises (malformed agent done-text)."""
-
-    @property
-    def structured_output(self):
-        raise ValueError("agent done-text is not valid ApplicationResult JSON")
+async def _trajs(db, app):
+    rows = await db.execute(select(RunTrajectory).where(RunTrajectory.application_id == app.id))
+    return list(rows.scalars().all())
 
 
 class TestRunApplyHarness:
     async def test_persists_trajectory_and_enqueues_review(self, db_session):
-        app = await _seed_app(db_session)
-        history = FakeHistory(actions=["go_to_url", "done"], urls=["https://x/job"])
+        app = await seed(db_session)
         redis = MagicMock()
         redis.enqueue_job = AsyncMock()
-
-        with _mock_browser(db_session, history):
+        with Seams(db_session):
             result = await apply_mod.run_apply(db_session, app, redis=redis)
-
-        assert result.submitted is True
-        trajs = (
-            await db_session.execute(
-                select(RunTrajectory).where(RunTrajectory.application_id == app.id)
-            )
-        ).scalars().all()
-        assert len(trajs) == 1
-        redis.enqueue_job.assert_awaited_once()
+        assert result.decision.status == ApplicationStatus.APPLIED
+        (traj,) = await _trajs(db_session, app)
+        assert traj.outcome == "submitted_confirmed" and traj.stop_reason == "done"
+        assert traj.status == "completed" and traj.ats_family == "greenhouse"
+        assert result.trajectory_id == traj.id
         call = redis.enqueue_job.await_args
-        assert call.args[0] == "review_application_run"
-        assert call.args[1] == trajs[0].id
+        assert call.args[0] == "review_application_run" and call.args[1] == traj.id
+        assert call.args[2]["outcome"] == "submitted_confirmed"
 
     async def test_no_redis_persists_trajectory_but_skips_review(self, db_session):
-        app = await _seed_app(db_session)
-        with _mock_browser(db_session, FakeHistory()):
+        app = await seed(db_session)
+        with Seams(db_session):
             await apply_mod.run_apply(db_session, app, redis=None)
-        trajs = (
-            await db_session.execute(
-                select(RunTrajectory).where(RunTrajectory.application_id == app.id)
-            )
-        ).scalars().all()
-        assert len(trajs) == 1
+        assert len(await _trajs(db_session, app)) == 1
 
-    async def test_malformed_structured_output_does_not_abort(self, db_session):
-        """A raising structured_output property must fall back, not crash + skip recording."""
-        app = await _seed_app(db_session)
-        with _mock_browser(db_session, _RaisingStructured(final="Submitted, confirmation #42")):
-            result = await apply_mod.run_apply(db_session, app, redis=None)
-        assert result.submitted is True  # fell back to final_result()
-        trajs = (
-            await db_session.execute(
-                select(RunTrajectory).where(RunTrajectory.application_id == app.id)
-            )
-        ).scalars().all()
-        assert len(trajs) == 1  # trajectory still persisted
-
-    async def test_run_failure_records_failed_trajectory_and_reraises(self, db_session):
-        """When agent.run raises, the harness must still record + review, then re-raise."""
-        app = await _seed_app(db_session)
+    async def test_engine_crash_becomes_a_failed_outcome_not_an_exception(self, db_session):
+        app = await seed(db_session)
         redis = MagicMock()
         redis.enqueue_job = AsyncMock()
 
-        with _mock_browser(db_session, run_side_effect=RuntimeError("CDP Connection refused")):
-            with pytest.raises(RuntimeError, match="Connection refused"):
-                await apply_mod.run_apply(db_session, app, redis=redis)
+        async def boom(req, io):
+            raise RuntimeError("CDP Connection refused")
 
-        trajs = (
-            await db_session.execute(
-                select(RunTrajectory).where(RunTrajectory.application_id == app.id)
+        with Seams(db_session, engine=boom):
+            result = await apply_mod.run_apply(db_session, app, redis=redis)
+        assert result.decision.status == ApplicationStatus.FAILED
+        assert result.decision.retry is True  # nothing submitted + transient wording
+        (traj,) = await _trajs(db_session, app)
+        assert traj.status == "failed" and traj.stop_reason == "crash"
+        assert any(
+            "Connection refused" in e for e in redis.enqueue_job.await_args.args[2]["errors"]
+        )
+
+    async def test_cancel_records_the_run_then_reraises(self, db_session):
+        app = await seed(db_session)
+
+        async def slow(req, io):
+            io.spent_usd = 0.3  # streamed cost survives a cancel
+            raise asyncio.CancelledError
+
+        with Seams(db_session, engine=slow) as seams:
+            with pytest.raises(asyncio.CancelledError):
+                await apply_mod.run_apply(db_session, app, redis=None)
+        (traj,) = await _trajs(db_session, app)
+        assert traj.stop_reason == "cancelled" and traj.status == "failed"
+        ledger = seams.record_usage.await_args.kwargs["ledger"]
+        assert ledger.total_usd == pytest.approx(0.3)
+
+    async def test_engine_cancelled_outcome_is_used_when_the_engine_provides_one(self, db_session):
+        from app.core.automation.runtime.engine import EngineCancelled
+
+        app = await seed(db_session)
+
+        async def cancelled(req, io):
+            raise EngineCancelled(
+                errored(stop_reason="cancelled", error_type="RunCancelled", cost_usd=0.7)
             )
-        ).scalars().all()
-        assert len(trajs) == 1 and trajs[0].status == "failed"
-        redis.enqueue_job.assert_awaited_once()
-        signals = redis.enqueue_job.await_args.args[2]
-        assert any("Connection refused" in e for e in signals["errors"])
+
+        with Seams(db_session, engine=cancelled) as seams:
+            with pytest.raises(asyncio.CancelledError):
+                await apply_mod.run_apply(db_session, app, redis=None)
+        assert seams.record_usage.await_args.kwargs["ledger"].total_usd == pytest.approx(0.7)
+        (traj,) = await _trajs(db_session, app)
+        assert traj.stop_reason == "cancelled" and traj.cost_usd == pytest.approx(0.7)
+
+    async def test_submit_seen_by_the_watcher_overrides_a_not_submitted_outcome(self, db_session):
+        app = await seed(db_session)
+
+        async def engine(req, io):
+            await io.emit_submit_attempt(url="https://x.example/apply", method="POST", step=3)
+            return errored(stop_reason="timeout", error="timed out")
+
+        with Seams(db_session, engine=engine):
+            result = await apply_mod.run_apply(db_session, app, redis=None)
+        assert result.outcome.outcome == "submitted_unconfirmed"
+        assert result.decision.status == ApplicationStatus.UNCONFIRMED
+        assert result.decision.retry is False
+        await db_session.refresh(app)
+        assert app.submission_evidence["submission_attempted"] is True  # durable marker
+
+    async def test_usage_is_billed_from_the_ledger_rows(self, db_session):
+        app = await seed(db_session)
+        with Seams(db_session, engine=lambda req, io: _ok()) as seams:
+            await apply_mod.run_apply(db_session, app, redis=None)
+        kwargs = seams.record_usage.await_args.kwargs
+        assert kwargs["provider"] == "bedrock" and kwargs["trace_id"] == app.id
+        assert kwargs["ledger"].total_usd == pytest.approx(0.25)
+
+    async def test_run_dir_is_always_removed(self, db_session):
+        import os
+
+        app = await seed(db_session)
+        dirs: list[str] = []
+
+        async def engine(req, io):
+            dirs.append(os.path.dirname(req.artifacts_dir))
+            raise RuntimeError("x")
+
+        with Seams(db_session, engine=engine):
+            await apply_mod.run_apply(db_session, app, redis=None)
+        assert dirs and not os.path.exists(dirs[0])
+
+    async def test_failure_class_is_diagnosed(self, db_session):
+        app = await seed(db_session)
+
+        async def engine(req, io):
+            return errored(stop_reason="budget", error_type="BudgetExceeded", error="cap")
+
+        with Seams(db_session, engine=engine):
+            result = await apply_mod.run_apply(db_session, app, redis=None)
+        assert result.decision.failure_class == FailureClass.BUDGET_EXCEEDED
+        (traj,) = await _trajs(db_session, app)
+        assert traj.failure_class == FailureClass.BUDGET_EXCEEDED
+
+
+async def _ok():
+    return confirmed()
 
 
 class TestReviewTask:
     async def test_loads_trajectory_and_runs_review(self, db_session):
-        db_session.add(User(id=TEST_USER_ID, email="u@x.com", hashed_password="x"))
+        await db_session.merge(User(id=TEST_USER_ID, email="u@x.com", hashed_password="x"))
         await db_session.commit()
         traj = await record.record_trajectory(
-            db_session, user_id=TEST_USER_ID, application_id="app1",
-            platform="linkedin", status="completed",
+            db_session,
+            user_id=TEST_USER_ID,
+            application_id="app1",
+            platform="linkedin",
+            status="completed",
         )
 
         session_cm = MagicMock()
         session_cm.__aenter__ = AsyncMock(return_value=db_session)
         session_cm.__aexit__ = AsyncMock(return_value=False)
 
-        with patch.object(tasks, "async_session_factory", return_value=session_cm), patch.object(
-            tasks, "build_llm_client_for_user", new=AsyncMock(return_value=MagicMock())
-        ), patch.object(
-            tasks, "review_run",
-            new=AsyncMock(return_value={"verdict": "success", "failure_class": None, "skill_id": None}),
-        ) as review:
-            await tasks.review_application_run({"redis": None}, traj.id, {"final_url": "x"})
+        with (
+            patch.object(review_mod, "async_session_factory", return_value=session_cm),
+            patch.object(
+                review_mod, "build_llm_client_for_user", new=AsyncMock(return_value=MagicMock())
+            ),
+            patch.object(
+                review_mod,
+                "review_run",
+                new=AsyncMock(
+                    return_value={"verdict": "success", "failure_class": None, "skill_id": None}
+                ),
+            ) as review,
+        ):
+            await review_mod.review_application_run({"redis": None}, traj.id, {"final_url": "x"})
 
         review.assert_awaited_once()
         assert review.await_args.args[2].id == traj.id
@@ -188,8 +195,9 @@ class TestReviewTask:
         session_cm = MagicMock()
         session_cm.__aenter__ = AsyncMock(return_value=db_session)
         session_cm.__aexit__ = AsyncMock(return_value=False)
-        with patch.object(tasks, "async_session_factory", return_value=session_cm), patch.object(
-            tasks, "review_run", new=AsyncMock()
-        ) as review:
-            await tasks.review_application_run({"redis": None}, "nonexistent-id")
+        with (
+            patch.object(review_mod, "async_session_factory", return_value=session_cm),
+            patch.object(review_mod, "review_run", new=AsyncMock()) as review,
+        ):
+            await review_mod.review_application_run({"redis": None}, "nonexistent-id")
         review.assert_not_awaited()
