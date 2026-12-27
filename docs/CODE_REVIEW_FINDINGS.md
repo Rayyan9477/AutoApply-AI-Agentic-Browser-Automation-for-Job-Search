@@ -1,3 +1,5 @@
+> **Historical record (2026-07-06).** Kept for context; it may not match the current code. Current state: [README](../README.md) and [docs index](README.md).
+
 # Codebase Review — Bugs & Issues (2026-07-06)
 
 Whole-system review of AutoApply AI (backend, frontend, structure, deploy). Baseline was

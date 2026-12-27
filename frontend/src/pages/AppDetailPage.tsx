@@ -1,30 +1,61 @@
+import { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 
+import { userFacingNote } from '@/lib/userCopy';
 import Icon from '@/components/ui/Icon';
 import RunTimeline from '@/components/applications/RunTimeline';
-import { useApplication, useUpdateApplicationStatus } from '@/hooks/useApplications';
+import CoverLetterCard from '@/components/applications/CoverLetterCard';
+import ApplyActions from '@/components/applications/ApplyActions';
+import NotesEditor from '@/components/applications/NotesEditor';
+import RunEvidencePanel from '@/components/applications/RunEvidencePanel';
+import ResumeTextModal from '@/components/resumes/ResumeTextModal';
+import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { useMutationError } from '@/hooks/useMutationError';
+import { useApplication, useRetryApplication, useUpdateStatus } from '@/hooks/useApplications';
 import { useAppStore } from '@/store/useAppStore';
-import { buildAppTimeline } from '@/lib/timeline';
-import { statusMeta, atsColor, atsPercent, relativeTime } from '@/lib/status';
+import { useFeatures } from '@/hooks/useFeatures';
+import { useRunEvidence } from '@/hooks/useRunEvidence';
+import { buildAppTimeline, buildManualTimeline } from '@/lib/timeline';
+import { statusMeta, atsColor, atsPercent, relativeTime, nextStatuses, canRetry, UNCONFIRMED_COPY } from '@/lib/status';
+import type { ApiError } from '@/types/api';
+import type { ApplicationStatus } from '@/types/application';
 
 const card: React.CSSProperties = {
   background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 'var(--r-lg)', boxShadow: 'var(--shadow-1)',
 };
-const ACTIVE = new Set(['queued', 'pending_review', 'approved', 'applying']);
+/** Pre-submission states get a one-click Withdraw (the backend forbids withdrawing mid-`applying`). */
+const QUICK_WITHDRAW = new Set(['queued', 'pending_review', 'approved']);
+
+const errDetail = (err: unknown, fallback: string) => (err as ApiError | null)?.detail ?? fallback;
 
 export default function AppDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const notify = useAppStore((s) => s.showNotification);
   const { data: app, isLoading, isError } = useApplication(id);
-  const updateStatus = useUpdateApplicationStatus();
+  useDocumentTitle(app ? `${app.job_title ?? 'Untitled role'} · Application` : 'Application');
+  const [resumeOpen, setResumeOpen] = useState(false);
+  const updateStatus = useUpdateStatus();
+  const retry = useRetryApplication();
+  const { features } = useFeatures();
+  const onMutationError = useMutationError();
+  const busy = updateStatus.isPending || retry.isPending;
+  const showRun = Boolean(app && (features.live_apply || app.outcome || app.status === 'unconfirmed'));
+  const { data: run } = useRunEvidence(app?.id, showRun);
 
-  const setStatus = (status: string, msg: string) =>
+  const setStatus = (status: ApplicationStatus, msg: string) =>
     app &&
     updateStatus.mutate(
-      { appId: app.id, update: { status } },
-      { onSuccess: () => notify(msg, 'success'), onError: () => notify('Could not update status', 'error') },
+      { appId: app.id, status },
+      { onSuccess: () => notify(msg, 'success'), onError: (err) => notify(errDetail(err, 'Could not update status'), 'error') },
     );
+
+  const rerun = () =>
+    app &&
+    retry.mutate(app.id, {
+      onSuccess: () => notify('Re-queued — the agent will retry', 'success'),
+      onError: (err) => onMutationError(err, errDetail(err, 'Could not re-run this application')),
+    });
 
   return (
     <div style={{ animation: 'aaUp .4s var(--ease) both', maxWidth: 860 }}>
@@ -48,7 +79,11 @@ export default function AppDetailPage() {
       ) : (
         (() => {
           const sm = statusMeta(app.status);
-          const steps = buildAppTimeline(app.apply_mode, app.status);
+          const unconfirmed = app.status === 'unconfirmed';
+          const steps = features.live_apply || unconfirmed
+            ? buildAppTimeline(app.apply_mode, app.status, { notes: userFacingNote(app), liveApply: true })
+            : buildManualTimeline(app.status);
+          const moves = nextStatuses(app.status);
           return (
             <>
               {/* Header */}
@@ -56,14 +91,14 @@ export default function AppDetailPage() {
                 <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
                   <div style={{ minWidth: 0 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                      <h1 style={{ margin: 0, font: '800 21px/1.2 var(--font)', letterSpacing: '-.02em' }}>{app.job_title ?? 'Untitled role'}</h1>
+                      <h1 style={{ margin: 0, font: '800 21px/1.2 var(--font)', letterSpacing: '-.02em', overflowWrap: 'anywhere' }}>{app.job_title ?? 'Untitled role'}</h1>
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 24, padding: '0 10px', borderRadius: 999, background: sm.soft, color: sm.color, font: '700 11.5px/1 var(--font)' }}>
                         <span style={{ width: 6, height: 6, borderRadius: '50%', background: sm.color }} />
                         {sm.label}
                       </span>
                     </div>
                     <p style={{ margin: '7px 0 0', font: '500 13px/1.4 var(--font)', color: 'var(--text-3)' }}>
-                      {app.company ?? '—'} · {app.apply_mode} mode · {app.applied_at ? `applied ${relativeTime(app.applied_at)}` : `created ${relativeTime(app.created_at)}`}
+                      {app.company ?? '—'} · {features.live_apply ? `${app.apply_mode} mode · ` : ''}{app.applied_at ? `applied ${relativeTime(app.applied_at)}` : `created ${relativeTime(app.created_at)}`}
                     </p>
                   </div>
                   {app.ats_score != null && (
@@ -74,29 +109,53 @@ export default function AppDetailPage() {
                   )}
                 </div>
 
+                {unconfirmed && (
+                  <div role="note" style={{ display: 'flex', gap: 9, alignItems: 'flex-start', marginTop: 14, padding: '10px 12px', borderRadius: 'var(--r-md)', background: 'var(--review-soft)', border: '1px solid var(--review)' }}>
+                    <span style={{ color: 'var(--review)', flex: '0 0 auto', marginTop: 1 }}><Icon name="alert" size={14} /></span>
+                    <span style={{ font: '500 12.5px/1.45 var(--font)', color: 'var(--text-2)' }}>{UNCONFIRMED_COPY}</span>
+                  </div>
+                )}
+
                 <div style={{ display: 'flex', gap: 9, marginTop: 16, flexWrap: 'wrap' }}>
-                  {app.status === 'failed' && (
-                    <ActionButton icon="refresh" label="Re-run" primary disabled={updateStatus.isPending} onClick={() => setStatus('queued', 'Re-queued — the agent will retry')} />
+                  {!features.live_apply && !unconfirmed && <ApplyActions app={app} />}
+                  {unconfirmed && (
+                    <>
+                      <ActionButton icon="check" label="Mark applied" primary disabled={busy} onClick={() => setStatus('applied', 'Marked as applied')} />
+                      <ActionButton icon="alert" label="Mark failed" disabled={busy} onClick={() => setStatus('failed', 'Marked as failed')} />
+                      <ActionButton icon="x" label="Withdraw" danger disabled={busy} onClick={() => setStatus('withdrawn', 'Application withdrawn')} />
+                    </>
                   )}
-                  {ACTIVE.has(app.status) && (
-                    <ActionButton icon="x" label="Withdraw" danger disabled={updateStatus.isPending} onClick={() => setStatus('withdrawn', 'Application withdrawn')} />
+                  {features.live_apply && canRetry(app.status) && (
+                    <ActionButton icon="refresh" label="Re-run" primary disabled={busy} onClick={rerun} />
                   )}
-                  <ActionButton icon="briefcase" label="View job" onClick={() => navigate('/jobs')} />
+                  {QUICK_WITHDRAW.has(app.status) && moves.includes('withdrawn') && (
+                    <ActionButton icon="x" label="Withdraw" danger disabled={busy} onClick={() => setStatus('withdrawn', 'Application withdrawn')} />
+                  )}
+                  {moves.length > 0 && !unconfirmed && (
+                    <MoveToSelect
+                      options={moves}
+                      disabled={busy}
+                      onMove={(s) => setStatus(s, `Moved to ${statusMeta(s).label}`)}
+                    />
+                  )}
+                  <ActionButton icon="briefcase" label="View job details" onClick={() => navigate(`/jobs?job=${encodeURIComponent(app.job_id)}`)} />
+                  {app.resume_id && <ActionButton icon="file" label="View résumé used" onClick={() => setResumeOpen(true)} />}
                 </div>
               </div>
 
               {/* Timeline */}
               <div style={{ ...card, padding: 20 }}>
-                <div style={{ font: '700 14px/1 var(--font)', letterSpacing: '-.01em', marginBottom: 16 }}>Run timeline</div>
+                <div style={{ font: '700 14px/1 var(--font)', letterSpacing: '-.01em', marginBottom: 16 }}>{features.live_apply ? 'Run timeline' : 'Progress'}</div>
                 <RunTimeline steps={steps} />
               </div>
 
-              {app.notes && (
-                <div style={{ ...card, padding: 18, marginTop: 16 }}>
-                  <div style={{ font: '700 13px/1 var(--font)', marginBottom: 8 }}>Notes</div>
-                  <p style={{ margin: 0, font: '500 12.5px/1.5 var(--font)', color: 'var(--text-2)' }}>{app.notes}</p>
-                </div>
-              )}
+              {run && <RunEvidencePanel run={run} />}
+
+              <CoverLetterCard app={app} />
+
+              <NotesEditor key={app.id} app={app} />
+
+              <ResumeTextModal title="Résumé used" resumeId={app.resume_id} open={resumeOpen} onClose={() => setResumeOpen(false)} />
             </>
           );
         })()
@@ -105,7 +164,44 @@ export default function AppDetailPage() {
   );
 }
 
-function ActionButton({ icon, label, onClick, primary, danger, disabled }: { icon: 'refresh' | 'x' | 'briefcase'; label: string; onClick: () => void; primary?: boolean; danger?: boolean; disabled?: boolean }) {
+/** "Move to…" control: lists only the manual transitions the backend allows from the current status. */
+function MoveToSelect({ options, disabled, onMove }: { options: ApplicationStatus[]; disabled?: boolean; onMove: (s: ApplicationStatus) => void }) {
+  // Browsing the options (arrow keys) must not change the status (WCAG 3.2.2): the move is only
+  // sent when the user confirms with the Move button.
+  const [choice, setChoice] = useState('');
+  return (
+    <span style={{ display: 'inline-flex', gap: 6 }}>
+      <select
+        aria-label="Move to"
+        value={choice}
+        disabled={disabled}
+        onChange={(e) => setChoice(e.target.value)}
+        style={{ height: 34, padding: '0 11px', borderRadius: 'var(--r-md)', background: 'var(--surface-2)', border: '1px solid var(--border-strong)', color: 'var(--text-2)', font: '700 12px/1 var(--font)', cursor: disabled ? 'default' : 'pointer', opacity: disabled ? 0.6 : 1 }}
+      >
+        <option value="">Move to…</option>
+        {options.map((s) => (
+          <option key={s} value={s}>{statusMeta(s).label}</option>
+        ))}
+      </select>
+      {choice && (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => {
+            const next = choice as ApplicationStatus;
+            setChoice('');
+            onMove(next);
+          }}
+          style={{ height: 34, padding: '0 13px', borderRadius: 'var(--r-md)', background: 'var(--accent)', border: '1px solid var(--accent)', color: 'var(--accent-ink)', font: '700 12px/1 var(--font)', cursor: disabled ? 'default' : 'pointer', opacity: disabled ? 0.6 : 1 }}
+        >
+          Move
+        </button>
+      )}
+    </span>
+  );
+}
+
+function ActionButton({ icon, label, onClick, primary, danger, disabled }: { icon: 'refresh' | 'x' | 'briefcase' | 'file' | 'check' | 'alert'; label: string; onClick: () => void; primary?: boolean; danger?: boolean; disabled?: boolean }) {
   const bg = primary ? 'var(--accent)' : danger ? 'var(--rejected-soft)' : 'var(--surface-2)';
   const color = primary ? 'var(--accent-ink)' : danger ? 'var(--rejected)' : 'var(--text-2)';
   const border = primary ? 'var(--accent)' : danger ? 'var(--rejected)' : 'var(--border)';

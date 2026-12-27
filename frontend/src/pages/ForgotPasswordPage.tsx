@@ -1,10 +1,14 @@
 import { useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 
 import { AuthShell, AuthField } from '@/components/auth/AuthShell';
 import { AuthNotice } from '@/components/auth/AuthNotice';
+import TurnstileWidget from '@/components/auth/TurnstileWidget';
+import { CaptchaRetry } from '@/components/auth/CaptchaRetry';
+import { useCaptcha } from '@/hooks/useCaptcha';
+import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { authService } from '@/services/authService';
-import type { ApiError } from '@/types/api';
+import { authErrorMessage } from '@/lib/errors';
 
 const backToSignIn = (
   <>
@@ -20,7 +24,10 @@ const backToSignIn = (
  * shows the same confirmation regardless of whether the account exists (no enumeration).
  */
 export default function ForgotPasswordPage() {
-  const [email, setEmail] = useState('');
+  useDocumentTitle('Forgot password');
+  const captcha = useCaptcha();
+  const stateEmail = (useLocation().state as { email?: unknown } | null)?.email;
+  const [email, setEmail] = useState(typeof stateEmail === 'string' ? stateEmail : '');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [sent, setSent] = useState(false);
@@ -30,10 +37,11 @@ export default function ForgotPasswordPage() {
     setError(null);
     setSubmitting(true);
     try {
-      await authService.forgotPassword(email);
+      await authService.forgotPassword(email, captcha.bodyToken);
       setSent(true);
     } catch (err) {
-      setError((err as ApiError).detail ?? 'Something went wrong. Please try again.');
+      if (captcha.enabled) captcha.reset(); // Turnstile tokens are single-use, whatever the failure
+      setError(authErrorMessage(err, 'Something went wrong. Please try again.'));
     } finally {
       setSubmitting(false);
     }
@@ -56,7 +64,7 @@ export default function ForgotPasswordPage() {
       subtitle="Enter your email and we'll send you a reset link."
       error={error}
       onSubmit={onSubmit}
-      submitting={submitting}
+      submitting={submitting || !captcha.ready || captcha.blocked}
       submitLabel={submitting ? 'Sending…' : 'Send reset link'}
       footer={backToSignIn}
     >
@@ -69,6 +77,8 @@ export default function ForgotPasswordPage() {
         autoComplete="email"
         required
       />
+      <CaptchaRetry failed={captcha.failed} onRetry={captcha.retry} />
+      <TurnstileWidget siteKey={captcha.siteKey} onToken={captcha.setToken} resetKey={captcha.resetKey} />
     </AuthShell>
   );
 }
