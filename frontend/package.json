@@ -11,7 +11,8 @@
     "test": "vitest",
     "test:run": "vitest run",
     "format": "prettier --write \"src/**/*.{ts,tsx,css}\"",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "smoke": "playwright test --project=smoke", "e2e:local": "playwright test --project=local"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.0.0",
@@ -22,9 +23,13 @@
     "zustand": "^4.4.0"
   },
   "devDependencies": {
+    "@fontsource/hanken-grotesk": "^5.3.0",
+    "@fontsource/jetbrains-mono": "^5.3.0",
+    "@playwright/test": "^1.65.1",
     "@testing-library/jest-dom": "^6.1.0",
     "@testing-library/react": "^14.1.0",
     "@testing-library/user-event": "^14.5.0",
+    "@types/node": "^20.19.43",
     "@types/react": "^18.2.0",
     "@types/react-dom": "^18.2.0",
     "@typescript-eslint/eslint-plugin": "^6.0.0",

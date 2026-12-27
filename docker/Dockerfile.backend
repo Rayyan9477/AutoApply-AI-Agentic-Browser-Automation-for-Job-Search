@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.11-slim-bookworm
 
 # WeasyPrint system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -9,13 +9,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # Copy application code first (needed for non-editable install)
-COPY backend/pyproject.toml backend/setup.cfg* ./
+COPY backend/pyproject.toml backend/constraints.txt backend/setup.cfg* ./
 COPY backend/app/ ./app/
 # Jinja/WeasyPrint document templates
 COPY templates/ ./templates/
 
 # Install Python dependencies (non-editable)
-RUN pip install --no-cache-dir ".[dev]"
+RUN pip install --no-cache-dir -c constraints.txt ".[dev]"
 
 # Install spaCy English model (required for ATS scoring)
 RUN python -m spacy download en_core_web_sm

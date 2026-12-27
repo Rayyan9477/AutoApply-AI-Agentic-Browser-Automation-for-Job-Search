@@ -1,5 +1,5 @@
 # Production worker image — adds Chromium for browser-use live-apply (heavier than the API).
-FROM python:3.11-slim
+FROM python:3.11-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -13,12 +13,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY backend/pyproject.toml ./
+COPY backend/pyproject.toml backend/constraints.txt ./
 COPY backend/app/ ./app/
 # Document templates (repo root) — the worker also renders resumes/cover letters via run_apply.
 COPY templates/ ./templates/
 
-RUN pip install ".[postgres,aws]" \
+RUN pip install -c constraints.txt ".[postgres,aws]" \
     && python -m spacy download en_core_web_sm
 
 # Chromium + its system deps for browser-use (installed to a shared, world-readable path).
