@@ -37,6 +37,18 @@ def test_dockerfiles_copy_templates() -> None:
         assert "COPY templates/" in text, f"{df.name} does not COPY templates/ into the image"
 
 
-def test_api_dockerfile_trusts_proxy_headers() -> None:
-    text = _DOCKERFILE_API.read_text(encoding="utf-8")
-    assert "--proxy-headers" in text, "API image must run uvicorn with --proxy-headers behind Caddy"
+def test_api_cmd_no_forwarded_allow_ips_star() -> None:
+    text = chr(10).join(
+        ln
+        for ln in _DOCKERFILE_API.read_text(encoding="utf-8").splitlines()
+        if not ln.lstrip().startswith("#")
+    )
+    assert "--forwarded-allow-ips" not in text
+    assert "--proxy-headers" not in text.replace("--no-proxy-headers", "")
+    assert "--no-proxy-headers" in text
+
+
+def test_only_main_dockerfile_supports_ecs_command_contract() -> None:
+    """ECS runs command [api|worker|migrate|dbbootstrap]; only docker/Dockerfile has the entrypoint."""
+    main = (_REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    assert 'ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]' in main

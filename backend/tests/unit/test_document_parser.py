@@ -47,9 +47,7 @@ def parser() -> DocumentParser:
 
 
 class TestParsePDF:
-    async def test_parse_pdf_extracts_text(
-        self, parser: DocumentParser, tmp_path: Path
-    ) -> None:
+    async def test_parse_pdf_extracts_text(self, parser: DocumentParser, tmp_path: Path) -> None:
         pdf_file = tmp_path / "resume.pdf"
         pdf_file.touch()
 
@@ -59,7 +57,9 @@ class TestParsePDF:
         mock_reader = MagicMock()
         mock_reader.pages = [mock_page]
 
-        with patch("app.core.documents.parser.DocumentParser._parse_pdf_sync", return_value=SAMPLE_RESUME):
+        with patch(
+            "app.core.documents.parser.DocumentParser._parse_pdf_sync", return_value=SAMPLE_RESUME
+        ):
             result = await parser.parse(pdf_file)
 
         assert isinstance(result, ParsedResume)
@@ -80,13 +80,15 @@ class TestParsePDF:
 
 
 class TestParseDocx:
-    async def test_parse_docx_extracts_text(
-        self, parser: DocumentParser, tmp_path: Path
-    ) -> None:
+    async def test_parse_docx_extracts_text(self, parser: DocumentParser, tmp_path: Path) -> None:
         docx_file = tmp_path / "resume.docx"
-        docx_file.touch()
+        import docx as _docx
 
-        with patch("app.core.documents.parser.DocumentParser._parse_docx_sync", return_value=SAMPLE_RESUME):
+        _docx.Document().save(str(docx_file))  # real (empty) docx: passes the zip pre-checks
+
+        with patch(
+            "app.core.documents.parser.DocumentParser._parse_docx_sync", return_value=SAMPLE_RESUME
+        ):
             result = await parser.parse(docx_file)
 
         assert isinstance(result, ParsedResume)
@@ -208,7 +210,7 @@ class TestParseSyncEdgeCases:
         mock_reader = MagicMock()
         mock_reader.pages = [mock_page]
 
-        with patch("PyPDF2.PdfReader", return_value=mock_reader):
+        with patch("pypdf.PdfReader", return_value=mock_reader):
             with pytest.raises(ParseError, match="No text content"):
                 parser._parse_pdf_sync(pdf_file)
 
@@ -225,10 +227,15 @@ class TestParseSyncEdgeCases:
             with pytest.raises(ParseError, match="No text content"):
                 parser._parse_docx_sync(docx_file)
 
-    async def test_parse_catches_generic_exception(self, parser: DocumentParser, tmp_path: Path) -> None:
+    async def test_parse_catches_generic_exception(
+        self, parser: DocumentParser, tmp_path: Path
+    ) -> None:
         pdf_file = tmp_path / "bad.pdf"
         pdf_file.touch()
 
         with patch.object(parser, "_parse_pdf_sync", side_effect=RuntimeError("boom")):
-            with pytest.raises(ParseError, match="boom"):
+            with pytest.raises(ParseError) as excinfo:
                 await parser.parse(pdf_file)
+        # User-safe: the internal reason ("boom") is logged, never surfaced.
+        assert excinfo.value.code == "RESUME_PARSE_FAILED"
+        assert "boom" not in excinfo.value.message
