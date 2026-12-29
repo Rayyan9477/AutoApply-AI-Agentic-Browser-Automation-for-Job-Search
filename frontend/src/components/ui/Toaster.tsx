@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 
+import { useMediaQuery } from '@/components/ui/useMediaQuery';
 import Icon, { type IconName } from '@/components/ui/Icon';
 import { useAppStore } from '@/store/useAppStore';
 
@@ -16,10 +17,12 @@ const META: Record<Severity, { color: string; soft: string; icon: IconName }> = 
 export default function Toaster() {
   const notification = useAppStore((s) => s.notification);
   const clearNotification = useAppStore((s) => s.clearNotification);
+  const compact = useMediaQuery('(max-width: 700px)');
 
   useEffect(() => {
     if (!notification) return;
-    const t = setTimeout(clearNotification, 5400);
+    // Errors stay longer; everything else clears quickly so it does not linger over actions.
+    const t = setTimeout(clearNotification, notification.severity === 'error' ? 6000 : 4000);
     return () => clearTimeout(t);
   }, [notification, clearNotification]);
 
@@ -27,7 +30,7 @@ export default function Toaster() {
   const m = META[notification.severity];
 
   return (
-    <div style={{ position: 'fixed', right: 20, bottom: 20, zIndex: 200, display: 'flex', flexDirection: 'column', gap: 10, pointerEvents: 'none' }}>
+    <div style={{ position: 'fixed', right: compact ? 10 : 20, left: compact ? 10 : undefined, top: compact ? 62 : 68, zIndex: 200, display: 'flex', flexDirection: 'column', alignItems: compact ? 'center' : 'flex-end', gap: 10, pointerEvents: 'none' }}>
       <div
         role="status"
         style={{

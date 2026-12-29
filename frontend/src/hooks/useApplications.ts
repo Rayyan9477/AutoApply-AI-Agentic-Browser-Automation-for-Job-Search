@@ -1,9 +1,6 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
 import * as appService from '@/services/applicationService';
-import type {
-  ApplicationCreate,
-  ApplicationStatusUpdate,
-} from '@/types/application';
+import type { ApplicationCreate, ApplicationStatus } from '@/types/application';
 
 const APPS_KEY = ['applications'] as const;
 
@@ -12,6 +9,7 @@ export function useApplications(page = 1, pageSize = 20, status?: string) {
   return useQuery({
     queryKey: [...APPS_KEY, 'list', page, pageSize, status],
     queryFn: () => appService.listApplications(page, pageSize, status),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -46,14 +44,6 @@ export function useApproveApplication() {
   });
 }
 
-/** Resolve a pending CAPTCHA/2FA intervention for an application. */
-export function useResolveIntervention() {
-  return useMutation({
-    mutationFn: ({ appId, response }: { appId: string; response: string }) =>
-      appService.resolveIntervention(appId, response),
-  });
-}
-
 /** Approve a set of staged applications together (batch flow). */
 export function useBulkApprove() {
   const queryClient = useQueryClient();
@@ -65,12 +55,46 @@ export function useBulkApprove() {
   });
 }
 
-/** Update an application's status. */
-export function useUpdateApplicationStatus() {
+/** Manually move an application to an allowed next status (see `nextStatuses`). */
+export function useUpdateStatus() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ appId, update }: { appId: string; update: ApplicationStatusUpdate }) =>
-      appService.updateApplicationStatus(appId, update),
+    mutationFn: ({ appId, status, notes }: { appId: string; status: ApplicationStatus; notes?: string | null }) =>
+      appService.updateStatus(appId, status, notes),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: APPS_KEY });
+    },
+  });
+}
+
+/** Save the user's own notes (separate from the system note; no status involved). */
+export function useUpdateNotes() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ appId, userNotes }: { appId: string; userNotes: string | null }) =>
+      appService.updateNotes(appId, userNotes),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: APPS_KEY });
+    },
+  });
+}
+
+/** Re-queue a failed / simulated / withdrawn application via the retry endpoint. */
+export function useRetryApplication() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (appId: string) => appService.retryApplication(appId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: APPS_KEY });
+    },
+  });
+}
+
+/** Generate (or regenerate) the cover letter for an application. */
+export function useGenerateCoverLetter() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (appId: string) => appService.generateCoverLetter(appId),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: APPS_KEY });
     },

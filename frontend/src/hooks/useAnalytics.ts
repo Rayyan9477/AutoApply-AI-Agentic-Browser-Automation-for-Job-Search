@@ -43,3 +43,12 @@ export function useTimeline() {
     queryFn: () => analyticsService.getTimeline(),
   });
 }
+
+/** Fetch the month-to-date LLM budget status. */
+export function useLLMBudget() {
+  return useQuery({
+    queryKey: [...ANALYTICS_KEY, 'llm-budget'],
+    queryFn: () => analyticsService.getLLMBudget(),
+    refetchInterval: 60_000,
+  });
+}
