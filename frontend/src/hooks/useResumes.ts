@@ -12,6 +12,15 @@ export function useResumes() {
   });
 }
 
+/** Fetch one résumé including its text; only runs while `enabled` (e.g. a modal is open). */
+export function useResume(resumeId: string | null | undefined, enabled = true) {
+  return useQuery({
+    queryKey: [...RESUMES_KEY, 'detail', resumeId],
+    queryFn: () => resumeService.getResume(resumeId as string),
+    enabled: enabled && !!resumeId,
+  });
+}
+
 /** Upload a resume file. */
 export function useUploadResume() {
   const queryClient = useQueryClient();
@@ -28,6 +37,17 @@ export function useGenerateResume() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (request: ResumeGenerateRequest) => resumeService.generateResume(request),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: RESUMES_KEY });
+    },
+  });
+}
+
+/** Delete a résumé (204). Refreshes the list. */
+export function useDeleteResume() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (resumeId: string) => resumeService.deleteResume(resumeId),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: RESUMES_KEY });
     },

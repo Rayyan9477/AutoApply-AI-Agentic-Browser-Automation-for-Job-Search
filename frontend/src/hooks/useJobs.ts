@@ -1,6 +1,6 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
 import * as jobService from '@/services/jobService';
-import type { JobSearchRequest } from '@/types/job';
+import type { JobSearchRequest, ManualJobRequest } from '@/types/job';
 
 const JOBS_KEY = ['jobs'] as const;
 
@@ -9,6 +9,7 @@ export function useJobs(page = 1, pageSize = 20, status?: string) {
   return useQuery({
     queryKey: [...JOBS_KEY, 'list', page, pageSize, status],
     queryFn: () => jobService.listJobs(page, pageSize, status),
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -35,6 +36,18 @@ export function useSearchJobs() {
 /** Analyze a job's match score. */
 export function useAnalyzeJob() {
   return useMutation({
-    mutationFn: (jobId: string) => jobService.analyzeJob(jobId),
+    mutationFn: ({ jobId, resumeId }: { jobId: string; resumeId?: string }) =>
+      jobService.analyzeJob(jobId, resumeId),
+  });
+}
+
+/** Add a job by hand; refreshes every job query so the new posting shows up. */
+export function useCreateManualJob() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (request: ManualJobRequest) => jobService.createManualJob(request),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: JOBS_KEY });
+    },
   });
 }
