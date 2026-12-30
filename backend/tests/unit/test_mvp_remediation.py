@@ -205,13 +205,14 @@ class TestResumeAutoescape:
 
         # Intercept WeasyPrint (imported inside _render_sync) so we assert on the HTML string only.
         class _FakeHTML:
-            def __init__(self, string: str) -> None:
+            def __init__(self, string: str, **kwargs: object) -> None:
                 captured["html"] = string
 
             def write_pdf(self, path, stylesheets=None) -> None:
                 Path(path).write_bytes(b"%PDF-1.4")
 
-        with patch("weasyprint.HTML", _FakeHTML), patch("weasyprint.CSS"):
+        # Patching weasyprint.HTML by name would import the native PDF stack first.
+        with patch.dict("sys.modules", {"weasyprint": MagicMock(HTML=_FakeHTML)}):
             renderer._render_sync(
                 "modern",
                 {"name": "A<b>C", "summary": "latency <5ms & up"},

@@ -99,6 +99,8 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 
 Prerequisites: Python 3.11 (the version the Docker images and CI use), the Pango system libraries WeasyPrint needs for PDF rendering (see the WeasyPrint installation guide for your OS), Node.js 20+, and a running Redis instance on `localhost:6379` (for example `docker compose up -d redis`).
 
+On 64-bit Windows, install [MSYS2](https://www.msys2.org/) and run `pacman -S mingw-w64-ucrt-x86_64-pango` in its UCRT64 shell. If PDF rendering reports a missing `libgobject-2.0-0`, set `$env:WEASYPRINT_DLL_DIRECTORIES = 'C:\msys64\ucrt64\bin'` in the PowerShell session that starts the backend. Adjust the path for your installation. After installing the Python dependencies, run `python -m weasyprint --info` to verify the [native dependencies](https://doc.courtbouillon.org/weasyprint/stable/first_steps.html#windows).
+
 1. **Backend API** (start from the repository root; the commands `cd` into `backend/`):
 
    macOS / Linux:
